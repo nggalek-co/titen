@@ -87,6 +87,7 @@ type desktop struct {
 	audioPhase                             audioCheckPhase
 	audioPermissions                       audio.PermissionStatus
 	audioPermissionsKnown                  bool
+	audioPermissionGated                   bool
 	audioCheckGeneration                   uint64
 	endpointGeneration                     uint64
 	onboardingOpen                         bool
@@ -737,7 +738,7 @@ func (d *desktop) view(c *ui.Context) {
 					components.Text(c, d.audioCheck).FontSize(12)
 					ui.Row(c).Gap(8).Children(func() {
 						components.Button(c, d.tr(c, "checkupAgain"), components.ButtonSecondary).Disabled(d.audioPhase == audioChecking).OnClick(d.probe)
-						if runtime.GOOS == "darwin" {
+						if d.audioPermissionGated {
 							components.Button(c, d.tr(c, "checkupRequestAccess"), components.ButtonSecondary).Disabled(d.audioPhase == audioChecking).OnClick(d.requestAudioAccess)
 							components.Button(c, d.tr(c, "checkupPermissions"), components.ButtonSecondary).OnClick(func() {
 								_ = mygo.Shell.OpenExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
@@ -815,7 +816,7 @@ func (d *desktop) onboardingView(c *ui.Context) {
 	sysGranted := d.audioPhase == audioReady || (d.audioPermissionsKnown && d.audioPermissions.SystemAudio)
 	micStatus := d.audioPermissions.MicrophoneStatus
 	sysStatus := d.audioPermissions.SystemAudioStatus
-	if runtime.GOOS != "darwin" {
+	if !d.audioPermissionGated {
 		micGranted = true
 		sysGranted = true
 	}
@@ -847,7 +848,7 @@ func (d *desktop) onboardingView(c *ui.Context) {
 					components.Text(c, d.permissionStatusLabel(c, micGranted, micStatus)).FontSize(11).FontWeight(600).TextColor(badgeColor)
 				})
 			})
-			if runtime.GOOS == "darwin" {
+			if d.audioPermissionGated {
 				ui.Row(c).Gap(8).Wrap().Children(func() {
 					components.Button(c.Key("onboard-req-mic"), d.tr(c, "onboardingRequestMic"), components.ButtonSecondary).
 						Disabled(d.audioPhase == audioChecking).
@@ -879,7 +880,7 @@ func (d *desktop) onboardingView(c *ui.Context) {
 					components.Text(c, d.permissionStatusLabel(c, sysGranted, sysStatus)).FontSize(11).FontWeight(600).TextColor(badgeColor)
 				})
 			})
-			if runtime.GOOS == "darwin" {
+			if d.audioPermissionGated {
 				components.Text(c, d.tr(c, "onboardingRestartNote")).FontSize(11).TextColor(t.TextMuted)
 				ui.Row(c).Gap(8).Wrap().Children(func() {
 					components.Button(c.Key("onboard-req-sys"), d.tr(c, "onboardingRequestSystem"), components.ButtonSecondary).
@@ -1717,7 +1718,7 @@ func main() {
 		os.Exit(1)
 	}
 	endpoint := cfg.ServerEndpoint
-	d := &desktop{service: app.NewService(store), store: store, dir: dir, settings: cfg, endpointInput: endpoint, page: "Record", onboardingOpen: !cfg.OnboardingCompleted, root: ctx, cancel: cancel, microphone: "System default"}
+	d := &desktop{service: app.NewService(store), store: store, dir: dir, settings: cfg, endpointInput: endpoint, page: "Record", onboardingOpen: !cfg.OnboardingCompleted, root: ctx, cancel: cancel, microphone: "System default", audioPermissionGated: runtime.GOOS == "darwin"}
 	d.service.RecordingsDir = filepath.Join(dir, "recordings")
 	// Keychain calls never run on the main thread: a stalled securityd reply
 	// would freeze startup before the window opens and block every quit.

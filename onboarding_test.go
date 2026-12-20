@@ -10,10 +10,11 @@ import (
 
 func TestOnboardingGatesAppUntilPermissionsReady(t *testing.T) {
 	d := &desktop{
-		settings:       app.Settings{ServerEndpoint: "http://localhost:3000", CaptureMode: "Both", Language: "en"},
-		page:           "Record",
-		onboardingOpen: true,
-		audioPhase:     audioFailed,
+		settings:             app.Settings{ServerEndpoint: "http://localhost:3000", CaptureMode: "Both", Language: "en"},
+		page:                 "Record",
+		onboardingOpen:       true,
+		audioPhase:           audioFailed,
+		audioPermissionGated: true,
 		audioPermissions: audio.PermissionStatus{
 			Microphone:        false,
 			SystemAudio:       false,
