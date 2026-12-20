@@ -166,7 +166,7 @@ func (c *Client) stream(ctx context.Context, audio <-chan []byte, notify func(Up
 	}
 	model := c.Model
 	if model == "" {
-		model = "stt-rt-v5"
+		model = "stt-rt-v6"
 	}
 	var samples int64
 	dialer := c.Dialer
