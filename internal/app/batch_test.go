@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -66,7 +68,9 @@ func TestBatchSyncUploadsAndPersistsTranscript(t *testing.T) {
 	if err = os.WriteFile(path, append(header[:], make([]byte, 3200)...), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = store.AddAudioChunk(ctx, storage.AudioChunk{ID: "chunk", MeetingID: meeting.ID, Index: 0, DurationMS: 100, Checksum: "sum", Path: path, SizeBytes: 3244, State: "local_ready"}); err != nil {
+	data, _ := os.ReadFile(path)
+	checksum := sha256.Sum256(data)
+	if err = store.AddAudioChunk(ctx, storage.AudioChunk{ID: "chunk", MeetingID: meeting.ID, Index: 0, DurationMS: 100, Checksum: hex.EncodeToString(checksum[:]), Path: path, SizeBytes: 3244, State: "local_ready"}); err != nil {
 		t.Fatal(err)
 	}
 	if err = store.FinishMeeting(ctx, meeting.ID); err != nil {

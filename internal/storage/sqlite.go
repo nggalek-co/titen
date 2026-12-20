@@ -16,6 +16,11 @@ import (
 )
 
 type Meeting struct {
+	RecoveryEnabled        bool       `json:"recoveryEnabled,omitempty"`
+	ConfirmedAudioMS       int64      `json:"confirmedAudioMs,omitempty"`
+	RecordedAudioMS        int64      `json:"recordedAudioMs,omitempty"`
+	TranscriptComplete     bool       `json:"transcriptComplete,omitempty"`
+	RecoveryFailed         bool       `json:"recoveryFailed,omitempty"`
 	BatchCloudStarted      bool       `json:"batchCloudStarted,omitempty"`
 	BatchDeviceFingerprint string     `json:"batchDeviceFingerprint,omitempty"`
 	BatchPending           bool       `json:"batchPending,omitempty"`
@@ -179,6 +184,71 @@ func (s *Store) RecoverInterruptedMeetings(ctx context.Context) error {
 	}
 	return nil
 }
+
+// Prepare the durable recovery record before native capture begins.
+func (s *Store) PrepareRecordingRecovery(ctx context.Context, id, endpoint, fingerprint string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.meeting(id)
+	if err != nil {
+		return err
+	}
+	m.RecoveryEnabled = true
+	m.BatchAccountEndpoint = endpoint
+	m.BatchDeviceFingerprint = fingerprint
+	return s.update(m)
+}
+
+func (s *Store) ConfirmAudioThrough(ctx context.Context, id string, through int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.meeting(id)
+	if err != nil {
+		return err
+	}
+	if through <= m.ConfirmedAudioMS {
+		return nil
+	}
+	m.ConfirmedAudioMS = through
+	return s.update(m)
+}
+
+// Reconcile the sealed local timeline with the confirmed provider prefix.
+// Never infer audio coverage from the end timestamp of a spoken token.
+func (s *Store) ReconcileRecording(ctx context.Context, id string) (Meeting, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.meeting(id)
+	if err != nil {
+		return m, err
+	}
+	rows, err := s.rows("SELECT COALESCE(MAX(start_ms+duration_ms),0) FROM audio_chunks WHERE meeting_id=?", id)
+	if err != nil {
+		return m, err
+	}
+	if len(rows) > 0 {
+		fmt.Sscan(rows[0][0], &m.RecordedAudioMS)
+	}
+	m.TranscriptComplete = m.ConfirmedAudioMS >= m.RecordedAudioMS && !m.BatchPending
+	return m, s.update(m)
+}
+
+func (s *Store) FinishBatchRecovery(ctx context.Context, id string, failed bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.meeting(id)
+	if err != nil {
+		return err
+	}
+	m.BatchPending = false
+	m.RecoveryFailed = failed
+	m.TranscriptComplete = !failed
+	if !failed {
+		m.ConfirmedAudioMS = max(m.ConfirmedAudioMS, m.RecordedAudioMS)
+	}
+	return s.update(m)
+}
+
 func (s *Store) BeginBatchRecovery(ctx context.Context, id, endpoint, fingerprint string, acknowledgedMS int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -191,6 +261,8 @@ func (s *Store) BeginBatchRecovery(ctx context.Context, id, endpoint, fingerprin
 	}
 	defer s.exec("ROLLBACK")
 	m.BatchPending = true
+	m.RecoveryFailed = false
+	m.TranscriptComplete = false
 	m.BatchCloudStarted = false
 	m.BatchAccountEndpoint = endpoint
 	m.BatchDeviceFingerprint = fingerprint

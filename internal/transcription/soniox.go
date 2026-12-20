@@ -24,6 +24,7 @@ type Update struct {
 	Finals           []transcript.Segment
 	Err              error
 	ConnectionStatus ConnectionStatus
+	ConfirmedAudioMS *int64
 }
 
 type ConnectionStatus uint8

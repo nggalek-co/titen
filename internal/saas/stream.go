@@ -2,6 +2,7 @@ package saas
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -59,6 +60,7 @@ type streamCursor struct {
 	retryAudio     []byte
 	audioBytesSent int64
 	acknowledgedMS int64
+	finalizedMS    int64
 }
 
 const pcmBytesPerSecond = 16000 * 2
@@ -359,12 +361,15 @@ func (c *Client) streamGrant(ctx context.Context, session Session, audio <-chan 
 	if c.dialProvider != nil {
 		dial = c.dialProvider
 	}
-	conn, resp, err := dial(ctx, session.WSURL, http.Header{"Authorization": []string{"Bearer " + session.TemporaryAPIKey}})
+	headers := http.Header{"Authorization": []string{"Bearer " + session.TemporaryAPIKey}}
+	conn, resp, err := dial(ctx, session.WSURL, headers)
 	if err != nil {
 		code := 0
 		if resp != nil {
 			code = resp.StatusCode
-			resp.Body.Close()
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -374,75 +379,49 @@ func (c *Client) streamGrant(ctx context.Context, session Session, audio <-chan 
 		}
 		return nil, providerInterrupted("Soniox connection failed")
 	}
-	defer conn.Close()
-	conn.SetReadLimit(4 << 20)
-	conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	startMessage := map[string]any{
-		"model": session.Model, "audio_format": "pcm_s16le", "sample_rate": 16000,
-		"num_channels":               1,
-		"enable_speaker_diarization": true, "enable_endpoint_detection": true,
+	native := reconnectState{enabled: session.Model == "stt-rt-v6"}
+	config := map[string]any{"model": session.Model, "audio_format": "pcm_s16le", "sample_rate": 16000, "num_channels": 1, "enable_speaker_diarization": true, "enable_endpoint_detection": true}
+	if native.enabled {
+		config["enable_reconnect"] = true
 	}
 	if session.TranscriptionConfig == nil {
-		// Older backends do not return transcriptionConfig. Keep their existing
-		// Indonesian and English behavior until the backend is upgraded.
-		startMessage["language_hints"] = []string{"id", "en"}
+		config["language_hints"] = []string{"id", "en"}
 	} else {
 		if len(session.TranscriptionConfig.LanguageHints) > 0 {
-			startMessage["language_hints"] = session.TranscriptionConfig.LanguageHints
+			config["language_hints"] = session.TranscriptionConfig.LanguageHints
 		}
 		if len(session.TranscriptionConfig.VocabularyTerms) > 0 {
-			startMessage["context"] = map[string]any{"terms": session.TranscriptionConfig.VocabularyTerms}
+			config["context"] = map[string]any{"terms": session.TranscriptionConfig.VocabularyTerms}
 		}
 	}
-	if err := conn.WriteJSON(startMessage); err != nil {
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if err = conn.WriteJSON(config); err != nil {
+		_ = conn.Close()
 		return nil, providerInterrupted("Soniox stream configuration failed")
 	}
+	socket := startProviderConnection(conn)
 	if notify != nil {
 		notify(transcription.Update{ConnectionStatus: transcription.ConnectionConnected})
 	}
-	if len(cursor.retryAudio) > 0 {
-		conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		if err := conn.WriteMessage(websocket.BinaryMessage, cursor.retryAudio); err != nil {
-			return nil, providerInterrupted("Soniox audio upload failed")
-		}
-		cursor.audioBytesSent += int64(len(cursor.retryAudio))
-		cursor.retryAudio = nil
-	}
-
-	updates := make(chan providerUpdate, 64)
-	readerDone := make(chan struct{})
-	go func() {
-		defer close(readerDone)
-		var assembler transcription.Assembler
-		for {
-			_, raw, readErr := conn.ReadMessage()
-			event := providerUpdate{}
-			if readErr != nil {
-				event.err = providerInterrupted("Soniox disconnected")
-			} else {
-				event.update, event.finished, event.err = assembler.Update(raw)
-				for i := range event.update.Finals {
-					event.update.Finals[i].StartMS += offsetMs
-					event.update.Finals[i].EndMS += offsetMs
-				}
-				if notify != nil {
-					notify(event.update)
-				}
-			}
-			updates <- event
-			if event.err != nil || event.finished {
-				return
-			}
-		}
-	}()
+	var assembler transcription.Assembler
 	appendFinals := func(u transcription.Update) {
-		for _, segment := range u.Finals {
+		for _, seg := range u.Finals {
 			cursor.sequence++
-			cursor.pending = append(cursor.pending, cloudSegment{cursor.sequence, segment.Text, segment.Speaker, segment.StartMS, segment.EndMS})
+			cursor.pending = append(cursor.pending, cloudSegment{cursor.sequence, seg.Text, seg.Speaker, seg.StartMS, seg.EndMS})
+		}
+	}
+	advanceCoverage := func() {
+		if len(cursor.pending) == 0 && cursor.finalizedMS > cursor.acknowledgedMS {
+			cursor.acknowledgedMS = cursor.finalizedMS
+			if notify != nil {
+				confirmed := cursor.acknowledgedMS
+				notify(transcription.Update{ConfirmedAudioMS: &confirmed})
+			}
 		}
 	}
 	flush := func(syncCtx context.Context) error {
 		if len(cursor.pending) == 0 {
+			advanceCoverage()
 			return nil
 		}
 		count := min(100, len(cursor.pending))
@@ -454,61 +433,152 @@ func (c *Client) streamGrant(ctx context.Context, session Session, audio <-chan 
 			}
 			return errors.New("Titen transcript sync failed; transcript remains saved on this device")
 		}
-		for _, seg := range cursor.pending[:count] {
-			cursor.acknowledgedMS = max(cursor.acknowledgedMS, seg.EndMS)
-		}
 		cursor.pending = cursor.pending[count:]
+		advanceCoverage()
 		return nil
 	}
-
-	defer func() {
-		conn.Close()
-		for {
-			select {
-			case event := <-updates:
-				appendFinals(event.update)
-			case <-readerDone:
-				for len(updates) > 0 {
-					appendFinals((<-updates).update)
-				}
-				if renewable && (errors.Is(result, errProviderInterrupted) || (next != nil && result == nil)) {
-					return
-				}
-				syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-				defer cancel()
-				for len(cursor.pending) > 0 {
-					if err := flush(syncCtx); err != nil {
-						if errors.Is(err, errTranscriptSyncDeferred) && syncCtx.Err() == nil {
-							timer := time.NewTimer(time.Second)
-							select {
-							case <-timer.C:
-							case <-syncCtx.Done():
-								timer.Stop()
-							}
-							continue
-						}
-						if errors.Is(err, errTranscriptSyncDeferred) {
-							err = errors.New("Titen transcript sync timed out; transcript remains saved on this device")
-						}
-						result = errors.Join(result, err)
-						break
-					}
-				}
-				return
+	process := func(raw []byte) (bool, error) {
+		var event reconnectEvent
+		if err := json.Unmarshal(raw, &event); err != nil {
+			return false, err
+		}
+		handled, err := native.control(event)
+		if err != nil || handled {
+			return false, err
+		}
+		u, finished, err := assembler.Update(raw)
+		if err != nil {
+			return false, c.classifyStreamError(session.SessionID, err)
+		}
+		for i := range u.Finals {
+			u.Finals[i].StartMS += offsetMs
+			u.Finals[i].EndMS += offsetMs
+		}
+		appendFinals(u)
+		// The provider's finalized audio clock covers silence as well as spoken words.
+		// Only advance a contiguous prefix, clamped to PCM actually sent.
+		if cursor.finalizedMS >= offsetMs {
+			progress := int64(0)
+			if event.FinalAudioMS != nil {
+				progress = *event.FinalAudioMS
+			}
+			if finished && event.TotalAudioMS != nil {
+				progress = max(progress, *event.TotalAudioMS)
+			}
+			if progress >= 0 {
+				cursor.finalizedMS = max(cursor.finalizedMS, min(cursor.offsetMs(), offsetMs+progress))
 			}
 		}
+		if event.Seq != nil && native.available() {
+			native.lastSeq = *event.Seq
+		}
+		if notify != nil {
+			notify(u)
+		}
+		advanceCoverage()
+		return finished, nil
+	}
+	closeSocket := func() {
+		if socket != nil {
+			socket.close()
+			socket = nil
+		}
+	}
+	reconnect := func() error {
+		if !native.available() {
+			return providerInterrupted("Soniox disconnected")
+		}
+		if notify != nil {
+			notify(transcription.Update{ConnectionStatus: transcription.ConnectionReconnecting})
+		}
+		closeSocket()
+		resumed, err := native.resume(ctx, dial, headers)
+		if err != nil {
+			return &BatchFallbackError{AcknowledgedMS: cursor.acknowledgedMS}
+		}
+		socket = resumed
+		if notify != nil {
+			notify(transcription.Update{ConnectionStatus: transcription.ConnectionConnected})
+		}
+		return nil
+	}
+	send := func(kind int, data []byte) error {
+		if err := native.remember(providerFrame{kind: kind, data: data}); err != nil {
+			return &BatchFallbackError{AcknowledgedMS: cursor.acknowledgedMS}
+		}
+		if native.enabled && kind == websocket.BinaryMessage {
+			cursor.audioBytesSent += int64(len(data))
+		}
+		_ = socket.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if err := socket.conn.WriteMessage(kind, data); err != nil {
+			if native.available() {
+				return reconnect()
+			}
+			if kind == websocket.BinaryMessage && !native.enabled {
+				cursor.retryAudio = data
+			}
+			return providerInterrupted("Soniox message upload failed")
+		}
+		if !native.enabled && kind == websocket.BinaryMessage {
+			cursor.audioBytesSent += int64(len(data))
+		}
+		return nil
+	}
+	defer func() {
+		if socket != nil {
+			// Finish processing the already-queued responses before the last sync.
+			socket.close()
+			for message := range socket.messages {
+				if message.err == nil {
+					_, _ = process(message.data)
+				}
+			}
+			socket = nil
+		}
+		if renewable && (errors.Is(result, errProviderInterrupted) || (next != nil && result == nil)) && !c.FallbackToBatch {
+			return
+		}
+		syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		for len(cursor.pending) > 0 {
+			if err := flush(syncCtx); err != nil {
+				if errors.Is(err, errTranscriptSyncDeferred) && syncCtx.Err() == nil {
+					select {
+					case <-time.After(time.Second):
+					case <-syncCtx.Done():
+					}
+					continue
+				}
+				if errors.Is(err, errTranscriptSyncDeferred) {
+					err = errors.New("Titen transcript sync timed out; transcript remains saved on this device")
+				}
+				result = errors.Join(result, err)
+				break
+			}
+		}
+		advanceCoverage()
 	}()
+	if len(cursor.retryAudio) > 0 {
+		pcm := cursor.retryAudio
+		cursor.retryAudio = nil
+		if err := send(websocket.BinaryMessage, pcm); err != nil {
+			return nil, err
+		}
+	}
 	syncInterval := c.syncInterval
 	if syncInterval <= 0 {
 		syncInterval = 5 * time.Second
 	}
 	ticker := time.NewTicker(syncInterval)
 	defer ticker.Stop()
-	keepAliveInterval := c.keepAliveInterval
-	if keepAliveInterval <= 0 {
-		keepAliveInterval = 10 * time.Second
+	pingInterval := c.keepAliveInterval
+	if pingInterval <= 0 {
+		pingInterval = 10 * time.Second
 	}
-	keepAlive := time.NewTicker(keepAliveInterval)
+	if native.enabled {
+		pingInterval = min(pingInterval, 5*time.Second)
+	}
+	keepAlive := time.NewTicker(pingInterval)
 	defer keepAlive.Stop()
 	duration := time.NewTimer(time.Duration(session.MaxSessionDurationSeconds) * time.Second)
 	defer duration.Stop()
@@ -519,6 +589,15 @@ func (c *Client) streamGrant(ctx context.Context, session Session, audio <-chan 
 			timer.Stop()
 		}
 	}()
+	finish := func() error {
+		audio = nil
+		rotate = nil
+		if timer == nil {
+			timer = time.NewTimer(15 * time.Second)
+			finalization = timer.C
+		}
+		return send(websocket.TextMessage, nil)
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -532,31 +611,37 @@ func (c *Client) streamGrant(ctx context.Context, session Session, audio <-chan 
 			return next, err
 		case replacement := <-rotate:
 			next = &replacement
-			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteMessage(websocket.TextMessage, nil); err != nil {
-				return next, errors.New("Soniox could not finish the transcription stream")
+			if err := finish(); err != nil {
+				return next, err
 			}
-			audio = nil
-			rotate = nil
-			timer = time.NewTimer(15 * time.Second)
-			finalization = timer.C
-		case event := <-updates:
-			appendFinals(event.update)
-			if len(cursor.pending) > 1000 {
-				return next, errors.New("Titen transcript upload queue is full; transcript remains saved on this device")
-			}
-			if event.err != nil {
-				classified := c.classifyStreamError(session.SessionID, event.err)
-				if audio == nil && errors.Is(classified, errProviderInterrupted) {
-					return next, errors.New("Soniox disconnected before finalizing; unfinalized speech may be missing")
+		case message, ok := <-socket.messages:
+			if !ok || message.err != nil {
+				if native.available() {
+					if err := reconnect(); err != nil {
+						return next, err
+					}
+					continue
 				}
-				return next, classified
+				return next, providerInterrupted("Soniox disconnected")
 			}
-			if event.finished {
+			finished, err := process(message.data)
+			if err != nil {
+				if errors.Is(err, errProviderInterrupted) && native.available() {
+					if err := reconnect(); err != nil {
+						return next, err
+					}
+					continue
+				}
+				return next, err
+			}
+			if finished {
 				if renewable && audio != nil && next == nil {
 					return next, providerInterrupted("Soniox stream ended before transcription renewal completed")
 				}
 				return next, nil
+			}
+			if len(cursor.pending) > 1000 {
+				return next, errors.New("Titen transcript upload queue is full; transcript remains saved on this device")
 			}
 			if len(cursor.pending) >= 100 {
 				if err := flush(ctx); err != nil && !errors.Is(err, errTranscriptSyncDeferred) {
@@ -568,23 +653,24 @@ func (c *Client) streamGrant(ctx context.Context, session Session, audio <-chan 
 				return next, err
 			}
 		case <-keepAlive.C:
-			if audio != nil {
-				conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-				if err := conn.WriteJSON(map[string]string{"type": "keepalive"}); err != nil {
-					return next, providerInterrupted("Soniox keepalive failed")
+			if native.available() {
+				if err := native.ping(socket.conn, pingInterval); err != nil {
+					if err := reconnect(); err != nil {
+						return next, err
+					}
+				}
+			} else if audio != nil {
+				if err := send(websocket.TextMessage, []byte(`{"type":"keepalive"}`)); err != nil {
+					return next, err
 				}
 			}
 		case <-finalization:
-			return next, errors.New("Soniox transcription finalization timed out")
+			return next, providerInterrupted("Soniox transcription finalization timed out")
 		case pcm, ok := <-audio:
-			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if !ok {
-				if err := conn.WriteMessage(websocket.TextMessage, nil); err != nil {
-					return next, errors.New("Soniox could not finish the transcription stream")
+				if err := finish(); err != nil {
+					return next, err
 				}
-				audio = nil
-				timer = time.NewTimer(15 * time.Second)
-				finalization = timer.C
 				continue
 			}
 			if len(pcm) == 0 {
@@ -593,11 +679,9 @@ func (c *Client) streamGrant(ctx context.Context, session Session, audio <-chan 
 			if len(pcm)%2 != 0 {
 				return next, errors.New("Titen requires 16-bit mono PCM audio")
 			}
-			if err := conn.WriteMessage(websocket.BinaryMessage, pcm); err != nil {
-				cursor.retryAudio = pcm
-				return next, providerInterrupted("Soniox audio upload failed")
+			if err := send(websocket.BinaryMessage, pcm); err != nil {
+				return next, err
 			}
-			cursor.audioBytesSent += int64(len(pcm))
 		}
 	}
 }

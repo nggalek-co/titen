@@ -247,8 +247,19 @@ func (s *Service) syncBatch(ctx context.Context, client *saas.Client, meetingID 
 	if result.Pending > 0 {
 		return false
 	}
-	if result.Failed > 0 {
+	covered := meeting.ConfirmedAudioMS
+	for _, interval := range result.CompletedRanges {
+		if interval.StartMS <= covered {
+			covered = max(covered, interval.EndMS)
+		}
+	}
+	// All requested chunks must be covered, not just reported as uploaded.
+	if err := s.Store.ConfirmAudioThrough(ctx, meetingID, min(covered, meeting.RecordedAudioMS)); err != nil {
+		return false
+	}
+	missing := result.Failed > 0 || (meeting.RecoveryEnabled && covered < meeting.RecordedAudioMS)
+	if missing {
 		_ = s.Store.MarkMeetingInterrupted(ctx, meetingID)
 	}
-	return s.Store.SetBatchPending(ctx, meetingID, client.BaseURL, batchDeviceFingerprint(client), false) == nil
+	return s.Store.FinishBatchRecovery(ctx, meetingID, missing) == nil
 }

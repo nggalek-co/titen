@@ -136,6 +136,49 @@ func TestFailedFinalizationStaysIncompleteAfterMeetingEnds(t *testing.T) {
 		t.Fatalf("failed finalization looks complete: %+v %v", meetings, err)
 	}
 }
+
+func TestRecoveryTracksProviderCoverageAndFailedBatch(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := s.CreateMeeting(ctx, "Recover recording")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.PrepareRecordingRecovery(ctx, m.ID, "https://titen.test", "device"); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.AddAudioChunk(ctx, AudioChunk{ID: "chunk-1", MeetingID: m.ID, DurationMS: 60_000, Path: "audio.wav", State: "archived"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ConfirmAudioThrough(ctx, m.ID, 40_000); err != nil {
+		t.Fatal(err)
+	}
+	reconciled, err := s.ReconcileRecording(ctx, m.ID)
+	if err != nil || reconciled.RecordedAudioMS != 60_000 || reconciled.ConfirmedAudioMS != 40_000 || reconciled.TranscriptComplete {
+		t.Fatalf("incorrect partial coverage: %+v %v", reconciled, err)
+	}
+	if err = s.BeginBatchRecovery(ctx, m.ID, "https://titen.test", "device", reconciled.ConfirmedAudioMS); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.FinishBatchRecovery(ctx, m.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := s.Meeting(ctx, m.ID)
+	if err != nil || !failed.RecoveryFailed || failed.TranscriptComplete {
+		t.Fatalf("failed recovery state not retained: %+v %v", failed, err)
+	}
+	if err = s.BeginBatchRecovery(ctx, m.ID, "https://titen.test", "device", failed.ConfirmedAudioMS); err != nil {
+		t.Fatal(err)
+	}
+	retrying, err := s.Meeting(ctx, m.ID)
+	if err != nil || !retrying.BatchPending || retrying.RecoveryFailed {
+		t.Fatalf("retry did not clear failure state: %+v %v", retrying, err)
+	}
+}
 func TestRetryPreservesOrderAndMeetingIdentity(t *testing.T) {
 	ctx := context.Background()
 	s, e := Open(":memory:")

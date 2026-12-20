@@ -114,6 +114,7 @@ type desktop struct {
 	root                                   context.Context
 	cancel                                 context.CancelFunc
 	busy, quitting, quitRequested          bool
+	probing                                bool
 	microphoneTesting                      bool
 	microphoneTestLevel                    float64
 	microphoneTestStatus                   string
@@ -436,13 +437,19 @@ func purgeRejectedToken(key, token string) {
 	}
 }
 
-// probe refreshes the endpoint status pill. Read desktop fields on the UI
-// thread; the network call runs in a task goroutine.
+// probe refreshes the audio check and the endpoint status pill.
 func (d *desktop) probe() {
+	d.checkAudio()
+	d.checkAccount()
+}
+
+// checkAccount refreshes the endpoint status pill and credit balance. Read
+// desktop fields on the UI thread; the network call runs in a task goroutine.
+func (d *desktop) checkAccount() {
 	d.endpointGeneration++
 	generation := d.endpointGeneration
 	d.endpoint = endpointStatus{health: endpointUnknown}
-	d.checkAudio()
+	d.probing = true
 	endpoint := d.settings.ServerEndpoint
 	token := d.deviceToken
 	d.tasks.Add(1)
@@ -463,6 +470,7 @@ func (d *desktop) probe() {
 			d.win.Update(func() {
 				if generation == d.endpointGeneration {
 					d.endpoint = endpointStatus{health: endpointAttention, detailKey: "notSignedIn"}
+					d.probing = false
 				}
 			})
 			return
@@ -482,6 +490,7 @@ func (d *desktop) probe() {
 					d.deviceCode = ""
 				}
 				d.endpoint = status
+				d.probing = false
 			}
 		})
 	}()
@@ -549,6 +558,22 @@ func formatMinutes(min int) string {
 		return fmt.Sprintf("%dh %dm", min/60, min%60)
 	}
 	return fmt.Sprintf("%d min", min)
+}
+
+// balanceLabel mirrors the titlebar's remaining-credit text for the account
+// card so a refresh shows its result next to the button.
+func (d *desktop) balanceLabel(c *ui.Context) string {
+	switch d.endpoint.health {
+	case endpointReady:
+		mins := d.endpoint.minutesLeft
+		if d.snapshot.MinutesKnown {
+			mins = d.snapshot.MinutesLeft
+		}
+		return d.trf(c, "creditBalance", map[string]any{"left": formatMinutes(mins)})
+	case endpointAttention, endpointDown:
+		return d.tr(c, d.endpoint.detailKey)
+	}
+	return d.tr(c, "checkingServer")
 }
 
 // titlebar builds the floating header area: the recording state and the
@@ -1007,8 +1032,13 @@ func (d *desktop) historyView(c *ui.Context) {
 							}
 							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 								components.Text(c, meta).FontSize(11).TextColor(t.TextMuted)
-								if m.InterruptedAt != nil {
+								if m.InterruptedAt != nil && !m.TranscriptComplete {
 									components.Badge(c, d.tr(c, "interruptedMeeting"))
+								}
+								if m.BatchPending {
+									components.Badge(c, d.tr(c, "transcriptionPending"))
+								} else if m.RecoveryFailed {
+									components.Badge(c, d.tr(c, "transcriptionRecoveryFailed"))
 								}
 								if m.DocumentID != "" {
 									components.Badge(c, d.tr(c, "synced"))
@@ -1068,6 +1098,11 @@ func (d *desktop) historyView(c *ui.Context) {
 				}
 				components.Text(c, message).FontSize(12).TextColor(t.TextMuted)
 			}
+			if activeMeeting != nil && activeMeeting.BatchPending {
+				components.Text(c, d.tr(c, "transcriptionPendingDetail")).FontSize(12).TextColor(t.TextMuted)
+			} else if activeMeeting != nil && activeMeeting.RecoveryFailed {
+				components.Text(c, d.tr(c, "transcriptionRecoveryFailedDetail")).FontSize(12).TextColor(t.TextMuted)
+			}
 			ui.Scroll(c.Key("detail")).Grow(1).FillWidth().Gap(8).Children(func() {
 				if len(d.detail) == 0 {
 					ui.Column(c).Grow(1).Padding(32, 16).Center().Gap(6).Radius(t.Radius).Border(1, t.Border).Children(func() {
@@ -1115,7 +1150,11 @@ func (d *desktop) settingsView(c *ui.Context) {
 				if d.deviceCode != "" {
 					components.Text(c, d.trf(c, "approveCode", map[string]any{"code": d.deviceCode})).FontSize(13).FontWeight(600)
 				}
-				components.Button(c, d.tr(c, "openBilling"), components.ButtonSecondary).OnClick(func() { _ = mygo.Shell.OpenExternal(d.settings.ServerEndpoint + "/billing") })
+				ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
+					components.Button(c, d.tr(c, "openBilling"), components.ButtonSecondary).OnClick(func() { _ = mygo.Shell.OpenExternal(d.settings.ServerEndpoint + "/billing") })
+					components.Button(c, d.tr(c, "refreshBalance"), components.ButtonSecondary).Disabled(d.probing).OnClick(d.checkAccount)
+					components.Text(c, d.balanceLabel(c)).FontSize(12).TextColor(t.TextMuted)
+				})
 				components.Button(c, d.tr(c, "googleSettings"), components.ButtonSecondary).OnClick(func() { _ = mygo.Shell.OpenExternal(d.settings.ServerEndpoint + "/settings") })
 				ui.Column(c).Gap(5).Children(func() {
 					components.Text(c, d.tr(c, "language")).FontSize(12).FontWeight(600)

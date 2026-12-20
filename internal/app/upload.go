@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"os"
 
@@ -87,6 +90,10 @@ func (s *Service) uploadChunk(ctx context.Context, client *saas.Client, cloudMee
 	if err != nil {
 		return err
 	}
+	sum := sha256.Sum256(data)
+	if int64(len(data)) != chunk.SizeBytes || hex.EncodeToString(sum[:]) != chunk.Checksum {
+		return fmt.Errorf("local audio chunk failed integrity check")
+	}
 	if err := client.UploadAudio(ctx, registration.UploadURL, data); err != nil {
 		return err
 	}
@@ -121,9 +128,29 @@ func (s *Service) ResumeAudioUploads(ctx context.Context, client *saas.Client) {
 		if meeting.BatchAccountEndpoint != "" {
 			batchIDs[meeting.ID] = true
 		}
-		if meeting.BatchPending && meeting.BatchAccountEndpoint == client.BaseURL && meeting.BatchDeviceFingerprint == batchDeviceFingerprint(client) {
+		sameDevice := meeting.BatchAccountEndpoint == client.BaseURL && meeting.BatchDeviceFingerprint == batchDeviceFingerprint(client)
+		if meeting.RecoveryEnabled && !meeting.BatchPending && !meeting.TranscriptComplete && meeting.InterruptedAt != nil && sameDevice {
+			if err := s.recoverBatchFiles(ctx, meeting.ID); err != nil {
+				slog.Warn("interrupted recording recovery failed", "meeting_id", meeting.ID, "error", err)
+				continue
+			}
+			recovered, err := s.Store.ReconcileRecording(ctx, meeting.ID)
+			if err != nil {
+				continue
+			}
+			if recovered.RecordedAudioMS > recovered.ConfirmedAudioMS {
+				if err = s.Store.BeginBatchRecovery(ctx, meeting.ID, client.BaseURL, batchDeviceFingerprint(client), recovered.ConfirmedAudioMS); err != nil {
+					continue
+				}
+				meeting.BatchPending = true
+			}
+		}
+		if meeting.BatchPending && sameDevice {
 			if err := s.recoverBatchFiles(ctx, meeting.ID); err != nil {
 				slog.Warn("batch file recovery failed", "meeting_id", meeting.ID, "error", err)
+				continue
+			}
+			if _, err := s.Store.ReconcileRecording(ctx, meeting.ID); err != nil {
 				continue
 			}
 			s.startBatchWorker(ctx, client, meeting.ID)

@@ -30,12 +30,16 @@ func serviceFixture(t *testing.T, config testhelper.CaptureConfig) (*Service, Se
 	s := NewService(store)
 	s.finishTimeout = 100 * time.Millisecond
 	s.run = func(ctx context.Context, chunks <-chan []byte, notify func(transcription.Update)) error {
+		var bytes int64
 		for {
 			select {
-			case _, ok := <-chunks:
+			case pcm, ok := <-chunks:
 				if !ok {
+					confirmed := bytes / 32
+					notify(transcription.Update{ConfirmedAudioMS: &confirmed})
 					return nil
 				}
+				bytes += int64(len(pcm))
 			case <-ctx.Done():
 				return ctx.Err()
 			}

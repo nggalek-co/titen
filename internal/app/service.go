@@ -58,6 +58,9 @@ type Service struct {
 	recorder        *transcription.Recorder
 	client          *saas.Client
 	batch           atomic.Bool
+	liveGap         atomic.Bool
+	networkCancel   context.CancelFunc
+	recoveryCtx     context.Context
 	recorderMu      sync.Mutex
 	batchWorkers    map[string]bool
 	uploadMu        sync.Mutex
@@ -137,6 +140,7 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 	s.elapsed = 0
 	s.settings = cfg
 	s.batch.Store(false)
+	s.liveGap.Store(false)
 	s.seen = make(map[string]bool)
 	s.sessionID = ""
 	s.captureRestarts = 0
@@ -144,6 +148,9 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 	s.mu.Unlock()
 	streamCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
+	networkCtx, networkCancel := context.WithCancel(streamCtx)
+	s.networkCancel = networkCancel
+	s.recoveryCtx = ctx
 	s.chunks = make(chan []byte, preAuthorizationAudioChunks)
 	chunks := s.chunks
 	finishFailedStart := func(cause error) error {
@@ -155,6 +162,7 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 			s.recorder = nil
 		}
 		close(chunks)
+		networkCancel()
 		cancel()
 		s.failIncomplete(cause)
 		markErr := s.Store.MarkMeetingInterrupted(context.Background(), meeting.ID)
@@ -188,6 +196,9 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 			return finishFailedStart(err)
 		}
 		s.recorder = recorder
+		if err := s.Store.PrepareRecordingRecovery(ctx, meeting.ID, cfg.ServerEndpoint, batchDeviceFingerprint(client)); err != nil {
+			return finishFailedStart(err)
+		}
 		// Keep minute-sized local chunks ready for a seamless switch to async.
 		if err := recorder.EnableBatch(); err != nil {
 			return finishFailedStart(err)
@@ -246,7 +257,7 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 
 	s.networkDone = make(chan struct{})
 	done := s.networkDone
-	beatCtx, cancelBeat := context.WithCancel(streamCtx)
+	beatCtx, cancelBeat := context.WithCancel(networkCtx)
 	client.FallbackToBatch = s.recorder != nil
 	if beat := s.beat; beat != nil || session.SessionID != "" {
 		if beat == nil {
@@ -278,7 +289,7 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 				})
 			}
 		}
-		err := run(streamCtx, chunks, func(update transcription.Update) {
+		err := run(networkCtx, chunks, func(update transcription.Update) {
 			s.mu.Lock()
 			active := s.state.MeetingID == meeting.ID && s.state.State != Idle
 			if active && update.ConnectionStatus != transcription.ConnectionUnknown {
@@ -293,6 +304,13 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 			}
 			for i := range update.Finals {
 				update.Finals[i].MeetingID = meeting.ID
+			}
+			if update.ConfirmedAudioMS != nil && !s.liveGap.Load() && networkCtx.Err() == nil {
+				if err := s.Store.ConfirmAudioThrough(context.Background(), meeting.ID, *update.ConfirmedAudioMS); err != nil {
+					s.failIncomplete(err)
+					networkCancel()
+					return
+				}
 			}
 			if len(update.Finals) > 0 {
 				if err := s.Store.AddSegments(context.Background(), update.Finals); err != nil {
@@ -319,9 +337,15 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 				}
 			}
 		})
-		if err != nil && streamCtx.Err() == nil && client.FallbackToBatch && saas.CanFallbackToBatch(err) {
+		if err != nil && streamCtx.Err() == nil && client.FallbackToBatch && (saas.CanFallbackToBatch(err) || s.liveGap.Load()) {
 			cancelBeat()
-			if batchErr := s.activateBatch(ctx, client, meeting.ID, saas.BatchFallbackStartMS(err)); batchErr == nil {
+			through := saas.BatchFallbackStartMS(err)
+			if s.liveGap.Load() {
+				if saved, readErr := s.Store.Meeting(ctx, meeting.ID); readErr == nil {
+					through = saved.ConfirmedAudioMS
+				}
+			}
+			if batchErr := s.activateBatch(ctx, client, meeting.ID, through); batchErr == nil {
 				return
 			} else {
 				err = errors.Join(err, batchErr)
@@ -445,7 +469,12 @@ func (s *Service) beginCapture(ctx context.Context) error {
 			select {
 			case chunks <- chunk.PCM:
 			default:
-				s.failIncomplete(errors.New("transcription is behind; audio was dropped from the bounded buffer"))
+				if s.recorder != nil {
+					s.liveGap.Store(true)
+					s.networkCancel()
+				} else {
+					s.failIncomplete(errors.New("transcription is behind; audio was dropped from the bounded buffer"))
+				}
 			}
 			return nil
 		})
@@ -601,8 +630,23 @@ func (s *Service) stop(ctx context.Context) error {
 	s.mu.Lock()
 	incomplete := s.incomplete
 	s.mu.Unlock()
+	saved, reconcileErr := s.Store.ReconcileRecording(ctx, snap.MeetingID)
+	if reconcileErr != nil {
+		s.failIncomplete(reconcileErr)
+		incomplete = true
+	}
 	if !s.batch.Load() {
-		s.retainOrUpload(context.Background(), snap.MeetingID, incomplete && s.settings.RetainFullAudio)
+		if reconcileErr == nil && saved.RecoveryEnabled && saved.RecordedAudioMS > saved.ConfirmedAudioMS && s.client != nil {
+			if err := s.Store.BeginBatchRecovery(ctx, snap.MeetingID, s.client.BaseURL, batchDeviceFingerprint(s.client), saved.ConfirmedAudioMS); err == nil {
+				s.batch.Store(true)
+				s.startBatchWorker(s.recoveryCtx, s.client, snap.MeetingID)
+			} else {
+				s.failIncomplete(err)
+				incomplete = true
+			}
+		} else {
+			s.retainOrUpload(context.Background(), snap.MeetingID, incomplete && s.settings.RetainFullAudio)
+		}
 	}
 	if incomplete {
 		if err := s.Store.MarkMeetingInterrupted(context.Background(), snap.MeetingID); err != nil {
