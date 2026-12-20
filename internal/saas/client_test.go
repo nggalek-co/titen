@@ -154,20 +154,24 @@ func directSession() Session {
 
 func TestAuthorizeTranscriptionConfigCompatibility(t *testing.T) {
 	for _, test := range []struct {
-		name             string
+		name              string
+		model             string
 		includeConfig    bool
 		wantConfigAbsent bool
 	}{
-		{name: "older server omits config", wantConfigAbsent: true},
-		{name: "new server may send an empty config", includeConfig: true},
+		{name: "older server omits config", model: "stt-rt-v5", wantConfigAbsent: true},
+		{name: "new server may send an empty config", model: "stt-rt-v6", includeConfig: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("X-Titen-Soniox-Realtime-Model"); got != "stt-rt-v6" {
+					t.Errorf("capability header = %q", got)
+				}
 				response := map[string]any{
 					"sessionId": "s", "meetingId": "m", "reservationId": "r",
 					"wsUrl":           "wss://stt-rt.soniox.com/transcribe-websocket",
 					"temporaryApiKey": "temporary-secret", "expiresAt": time.Now().Add(time.Minute),
-					"maxSessionDurationSeconds": 600, "model": "stt-rt-v5",
+					"maxSessionDurationSeconds": 600, "model": test.model,
 				}
 				if test.includeConfig {
 					response["transcriptionConfig"] = map[string]any{
@@ -180,6 +184,9 @@ func TestAuthorizeTranscriptionConfigCompatibility(t *testing.T) {
 			session, err := (&Client{BaseURL: server.URL, Token: "device-secret"}).Authorize(context.Background(), "tag")
 			if err != nil {
 				t.Fatal(err)
+			}
+			if session.Model != test.model {
+				t.Fatalf("grant model = %q, want %q", session.Model, test.model)
 			}
 			if test.wantConfigAbsent && session.TranscriptionConfig != nil {
 				t.Fatalf("older response config=%+v", session.TranscriptionConfig)
