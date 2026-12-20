@@ -33,6 +33,7 @@ const (
 	ConnectionConnecting
 	ConnectionConnected
 	ConnectionReconnecting
+	ConnectionBatch
 )
 
 type token struct {

@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"titen/internal/audio"
@@ -56,6 +58,10 @@ type Service struct {
 	recorder        *transcription.Recorder
 	client          *saas.Client
 	needsRecovery   bool
+	batch           bool
+	batchTarget     atomic.Int64
+	batchWorkers    map[string]bool
+	uploadMu        sync.Mutex
 	capture         *audio.Capture
 	captureDone     chan struct{}
 	chunks          chan []byte
@@ -131,6 +137,8 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 	s.state.MinutesKnown = false
 	s.elapsed = 0
 	s.settings = cfg
+	s.batch = !cfg.RealtimeTranscription && s.RecordingsDir != ""
+	s.batchTarget.Store(10000)
 	s.seen = make(map[string]bool)
 	s.sessionID = ""
 	s.captureRestarts = 0
@@ -162,14 +170,18 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 			filepath.Join(s.RecordingsDir, meeting.ID), meeting.ID, audioRecordingLimitBytes,
 			func(meta transcription.ChunkMeta) {
 				state := "archived"
-				if cfg.RetainFullAudio {
+				if s.batch || cfg.RetainFullAudio {
 					state = "local_ready"
 				}
-				_ = s.Store.AddAudioChunk(context.Background(), storage.AudioChunk{
+				if err := s.Store.AddAudioChunk(context.Background(), storage.AudioChunk{
 					ID: meta.ID, MeetingID: meta.MeetingID, Index: meta.Index,
 					StartMS: meta.StartMS, DurationMS: meta.DurationMS, Checksum: meta.Checksum,
 					Path: meta.Path, SizeBytes: meta.SizeBytes, State: state,
-				})
+				}); err != nil {
+					s.failIncomplete(err)
+				} else if s.batch {
+					_ = os.Remove(meta.Path + ".start")
+				}
 			},
 			func(err error) { s.failIncomplete(err) },
 			storage.NewID,
@@ -178,12 +190,29 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 			return finishFailedStart(err)
 		}
 		s.recorder = recorder
+		if s.batch {
+			if err := recorder.EnableMicroBatch(func() int { return int(s.batchTarget.Load()) }); err != nil {
+				return finishFailedStart(err)
+			}
+			if err := s.Store.SetBatchPending(ctx, meeting.ID, cfg.ServerEndpoint, batchDeviceFingerprint(client), true); err != nil {
+				return finishFailedStart(err)
+			}
+		}
 		s.needsRecovery = false
 	}
 	if err := s.beginCapture(streamCtx); err != nil {
 		return finishFailedStart(err)
 	}
 
+	if s.batch {
+		s.networkDone = make(chan struct{})
+		close(s.networkDone)
+		s.mu.Lock()
+		s.state.TranscriptionStatus = transcription.ConnectionBatch
+		s.mu.Unlock()
+		s.startBatchWorker(ctx, client, meeting.ID)
+		return nil
+	}
 	authorize := s.authorize
 	if authorize == nil && s.run == nil {
 		authorize = func(ctx context.Context, client *saas.Client, title string) (saas.Session, error) {
@@ -400,6 +429,9 @@ func (s *Service) beginCapture(ctx context.Context) error {
 			if s.recorder != nil {
 				s.recorder.Write(chunk.PCM)
 			}
+			if s.batch {
+				return nil
+			}
 			select {
 			case chunks <- chunk.PCM:
 			default:
@@ -557,7 +589,9 @@ func (s *Service) stop(ctx context.Context) error {
 	s.mu.Lock()
 	incomplete := s.incomplete || s.needsRecovery
 	s.mu.Unlock()
-	s.retainOrUpload(context.Background(), snap.MeetingID, incomplete && s.settings.RetainFullAudio)
+	if !s.batch {
+		s.retainOrUpload(context.Background(), snap.MeetingID, incomplete && s.settings.RetainFullAudio)
+	}
 	if incomplete {
 		if err := s.Store.MarkMeetingInterrupted(context.Background(), snap.MeetingID); err != nil {
 			s.fail(fmt.Errorf("mark interrupted meeting: %w", err))

@@ -6,6 +6,7 @@ require (
 	github.com/egoist/mygo v0.5.5
 	github.com/gorilla/websocket v1.5.3
 	github.com/oneo-me/onevra/source v0.2026.13
+	github.com/zserge/govad v0.0.0-20260330155402-74750eabf3a4
 	golang.org/x/image v0.47.0
 	modernc.org/sqlite v1.60.1
 )

@@ -24,6 +24,8 @@ github.com/oneo-me/onevra/source v0.2026.13 h1:M+uT66yKAj06cXqiFP+56QwOzNm5y0kWP
 github.com/oneo-me/onevra/source v0.2026.13/go.mod h1:0aQLKIc/KdmUlDq51KOmNC/qvOb1IGDBfFCNuoUlvfk=
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
+github.com/zserge/govad v0.0.0-20260330155402-74750eabf3a4 h1:C+qXvLKxPHy1ATWWF+mAIp/5JtLawNahy/ICPPVrgPg=
+github.com/zserge/govad v0.0.0-20260330155402-74750eabf3a4/go.mod h1:e0lKrmGHlIQjttwSN+Ojgrj7P25o5w9jYOlAkyQ6JFk=
 golang.org/x/image v0.47.0 h1:za/8gVz++PPZqmZJBNSISICN5Rrj5zixP/8K++fgmqo=
 golang.org/x/image v0.47.0/go.mod h1:IkN5o4A7vq55vXN8FWjjnhg9Rs2GOtffqsSi9mWAKYE=
 golang.org/x/mod v0.41.0 h1:qJmnOUb4YB+FsEuM3HcWucdZASCPGhsX6uljO6pog0c=

@@ -39,7 +39,7 @@ func serviceFixture(t *testing.T, config testhelper.CaptureConfig) (*Service, Se
 			}
 		}
 	}
-	return s, Settings{HelperPath: helper}
+	return s, Settings{HelperPath: helper, RealtimeTranscription: true}
 }
 
 func awaitIdle(t *testing.T, s *Service) {

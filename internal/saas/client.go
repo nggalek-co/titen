@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"titen/internal/transcript"
 
 	"github.com/gorilla/websocket"
 )
@@ -382,6 +383,45 @@ func (c *Client) CreateCloudMeeting(ctx context.Context, title string) (string, 
 		return "", errors.New("Titen server returned an invalid meeting")
 	}
 	return result.MeetingID, nil
+}
+
+// CreateBatchMeeting uses a stable meeting ID so retries after a lost response converge.
+func (c *Client) CreateBatchMeeting(ctx context.Context, localID, title string) (string, error) {
+	if len(localID) != 32 {
+		return "", errors.New("invalid local meeting ID")
+	}
+	id := localID[:8] + "-" + localID[8:12] + "-4" + localID[13:16] + "-a" + localID[17:20] + "-" + localID[20:]
+	var result struct {
+		MeetingID string `json:"meetingId"`
+	}
+	_, err := c.request(ctx, http.MethodPost, "/api/meetings", map[string]string{"title": title, "meetingId": id}, &result, true)
+	if err != nil {
+		return "", err
+	}
+	if result.MeetingID != id {
+		return "", errors.New("unexpected cloud meeting ID")
+	}
+	return id, nil
+}
+
+func (c *Client) EndBatchMeeting(ctx context.Context, meetingID string) error {
+	var result json.RawMessage
+	_, err := c.request(ctx, http.MethodPatch, "/api/meetings", map[string]string{"meetingId": meetingID}, &result, true)
+	return err
+}
+
+type BatchTranscript struct {
+	Recording bool                 `json:"recording"`
+	Segments  []transcript.Segment `json:"segments"`
+	Pending   int                  `json:"pending"`
+	Failed    int                  `json:"failed"`
+	ChunkMS   int                  `json:"chunkMs"`
+}
+
+func (c *Client) BatchTranscript(ctx context.Context, meetingID string) (BatchTranscript, error) {
+	var result BatchTranscript
+	_, err := c.request(ctx, http.MethodGet, "/api/meetings?meetingId="+url.QueryEscape(meetingID), nil, &result, true)
+	return result, err
 }
 
 func (c *Client) RegisterChunk(ctx context.Context, chunk struct {

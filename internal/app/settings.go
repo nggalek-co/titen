@@ -10,13 +10,14 @@ import (
 )
 
 type Settings struct {
-	ServerEndpoint       string `json:"server_endpoint"`
-	ServerEndpointCustom bool   `json:"server_endpoint_custom,omitempty"`
-	MicrophoneID         string `json:"microphone_id"`
-	CaptureMode          string `json:"capture_mode"`
-	HelperPath           string `json:"helper_path"`
-	Language             string `json:"language"`
-	// RetainFullAudio enables recovery uploads. Local recording is always on.
+	ServerEndpoint        string `json:"server_endpoint"`
+	ServerEndpointCustom  bool   `json:"server_endpoint_custom,omitempty"`
+	MicrophoneID          string `json:"microphone_id"`
+	CaptureMode           string `json:"capture_mode"`
+	HelperPath            string `json:"helper_path"`
+	Language              string `json:"language"`
+	RealtimeTranscription bool   `json:"realtime_transcription,omitempty"`
+	// RetainFullAudio enables recovery uploads in live mode. Local recording is always on.
 	RetainFullAudio bool `json:"retain_full_audio,omitempty"`
 }
 

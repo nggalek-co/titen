@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+
+	"github.com/zserge/govad"
 )
 
 // Recorder writes the local full-meeting recording: bounded WAV
@@ -40,15 +43,21 @@ type Recorder struct {
 	failed    func(error)
 	newID     func() string
 
-	file    *os.File
-	name    string
-	index   int
-	startMS int64
-	written int64  // PCM bytes in the open file
-	tail    []byte // trailing audio replayed at the next chunk's start
-	total   int64  // bytes on disk for this meeting
-	synced  int64
-	done    bool
+	file       *os.File
+	name       string
+	index      int
+	startMS    int64
+	written    int64  // PCM bytes in the open file
+	tail       []byte // trailing audio replayed at the next chunk's start
+	total      int64  // bytes on disk for this meeting
+	synced     int64
+	done       bool
+	vad        *govad.VAD
+	vadFrame   []float32
+	silenceMS  int
+	targetMS   func() int
+	overlapMS  int
+	freshBytes int64
 }
 
 // NewRecorder starts a chunk writer in dir for one meeting. onChunk fires
@@ -57,7 +66,7 @@ func NewRecorder(dir, meetingID string, limitBytes int64, onChunk func(ChunkMeta
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	r := &Recorder{dir: dir, meetingID: meetingID, limit: limitBytes, onChunk: onChunk, failed: failed, newID: newID}
+	r := &Recorder{overlapMS: chunkOverlapMS, dir: dir, meetingID: meetingID, limit: limitBytes, onChunk: onChunk, failed: failed, newID: newID}
 	if err := r.open(0); err != nil {
 		return nil, err
 	}
@@ -93,6 +102,7 @@ func (r *Recorder) open(startMS int64) error {
 	}
 	r.file, r.name, r.startMS, r.written = file, path, startMS, 0
 	r.synced = 0
+	r.freshBytes = 0
 	if _, err = r.file.Write(make([]byte, chunkWavHeader)); err != nil {
 		return err
 	}
@@ -105,7 +115,17 @@ func (r *Recorder) open(startMS int64) error {
 		}
 		r.written = int64(len(r.tail))
 	}
-	return r.writeHeader()
+	if err := r.writeHeader(); err != nil {
+		return err
+	}
+	if r.vad != nil {
+		return r.checkpointStart()
+	}
+	return nil
+}
+
+func (r *Recorder) checkpointStart() error {
+	return os.WriteFile(r.name+".start", []byte(strconv.FormatInt(r.startMS, 10)), 0600)
 }
 
 func (r *Recorder) fail(err error) {
@@ -117,8 +137,25 @@ func (r *Recorder) fail(err error) {
 
 // Write appends one PCM buffer. The audio path calls it per pipeline
 // chunk; files stay small and writes are sequential.
+// EnableMicroBatch uses Silero VAD with the original 16 kHz PCM; target can
+// change while recording in response to queued uploads.
+func (r *Recorder) EnableMicroBatch(target func() int) error {
+	detector, err := govad.New()
+	if err != nil {
+		return err
+	}
+	r.vad = detector
+	r.targetMS = target
+	r.overlapMS = 1000
+	return r.checkpointStart()
+}
+
 func (r *Recorder) Write(pcm []byte) {
 	if r.done || len(pcm) == 0 {
+		return
+	}
+	if r.vad != nil {
+		r.writeMicroBatch(pcm)
 		return
 	}
 	maxBytes := int64(ChunkMaxMS * pcmBytesPerMS)
@@ -133,12 +170,44 @@ func (r *Recorder) Write(pcm []byte) {
 	r.append(pcm)
 }
 
+func (r *Recorder) writeMicroBatch(pcm []byte) {
+	for len(pcm) > 0 && !r.done {
+		n := min(len(pcm), (govad.SamplesPerFrame-len(r.vadFrame))*2)
+		for i := 0; i+1 < n; i += 2 {
+			r.vadFrame = append(r.vadFrame, float32(int16(binary.LittleEndian.Uint16(pcm[i:])))/32768)
+		}
+		r.append(pcm[:n])
+		pcm = pcm[n:]
+		if len(r.vadFrame) != govad.SamplesPerFrame {
+			continue
+		}
+		if r.vad.Process(r.vadFrame) < 0.5 {
+			r.silenceMS += 32
+		} else {
+			r.silenceMS = 0
+		}
+		r.vadFrame = r.vadFrame[:0]
+		elapsed := r.freshBytes / pcmBytesPerMS
+		target := int64(max(10000, min(60000, r.targetMS())))
+		if elapsed >= target && (r.silenceMS >= 640 || elapsed >= max(30000, target)) {
+			// Preserve extra context only when we have to split continuous speech.
+			if r.silenceMS >= 640 {
+				r.overlapMS = 0
+			} else {
+				r.overlapMS = 1000
+			}
+			r.rotate()
+		}
+	}
+}
+
 func (r *Recorder) append(pcm []byte) {
 	if _, err := r.file.Write(pcm); err != nil {
 		r.fail(fmt.Errorf("audio chunk write failed: %w", err))
 		return
 	}
 	r.written += int64(len(pcm))
+	r.freshBytes += int64(len(pcm))
 	if r.written-r.synced >= 16000*2 {
 		if err := r.writeHeader(); err != nil {
 			r.fail(fmt.Errorf("audio header checkpoint failed: %w", err))
@@ -153,15 +222,19 @@ func (r *Recorder) append(pcm []byte) {
 }
 
 func (r *Recorder) rotate() {
-	overlap := int64(chunkOverlapMS * pcmBytesPerMS)
-	if r.written > overlap {
+	overlap := int64(r.overlapMS * pcmBytesPerMS)
+	if overlap > 0 && r.written > overlap {
 		r.tail = make([]byte, overlap)
 		_, _ = r.file.ReadAt(r.tail, chunkWavHeader+r.written-overlap)
 	} else {
 		r.tail = nil
 	}
+	next := r.startMS + (r.written-int64(len(r.tail)))/pcmBytesPerMS
 	r.seal()
-	next := r.startMS + int64(ChunkMaxMS)
+	r.file = nil
+	if r.done {
+		return
+	}
 	if err := r.open(next); err != nil {
 		r.fail(fmt.Errorf("audio chunk rotation failed: %w", err))
 	}
@@ -205,7 +278,13 @@ func (r *Recorder) Close() {
 	}
 	r.done = true
 	if r.file != nil {
-		r.seal()
+		if r.freshBytes == 0 {
+			_ = r.file.Close()
+			_ = os.Remove(r.name)
+			_ = os.Remove(r.name + ".start")
+		} else {
+			r.seal()
+		}
 		r.file = nil
 	}
 }

@@ -16,17 +16,20 @@ import (
 )
 
 type Meeting struct {
-	CloudEndpoint    string     `json:"cloudEndpoint,omitempty"`
-	CloudMeetingID   string     `json:"cloudMeetingId,omitempty"`
-	ID               string     `json:"id"`
-	Title            string     `json:"title"`
-	CreatedAt        time.Time  `json:"createdAt"`
-	EndedAt          *time.Time `json:"endedAt,omitempty"`
-	InterruptedAt    *time.Time `json:"interruptedAt,omitempty"`
-	DocumentID       string     `json:"documentId"`
-	NeedsDocument    bool       `json:"needsDocument"`
-	DocumentAttempts int        `json:"documentAttempts"`
-	DocumentRetryAt  time.Time  `json:"documentRetryAt"`
+	BatchDeviceFingerprint string     `json:"batchDeviceFingerprint,omitempty"`
+	BatchPending           bool       `json:"batchPending,omitempty"`
+	BatchAccountEndpoint   string     `json:"batchAccountEndpoint,omitempty"`
+	CloudEndpoint          string     `json:"cloudEndpoint,omitempty"`
+	CloudMeetingID         string     `json:"cloudMeetingId,omitempty"`
+	ID                     string     `json:"id"`
+	Title                  string     `json:"title"`
+	CreatedAt              time.Time  `json:"createdAt"`
+	EndedAt                *time.Time `json:"endedAt,omitempty"`
+	InterruptedAt          *time.Time `json:"interruptedAt,omitempty"`
+	DocumentID             string     `json:"documentId"`
+	NeedsDocument          bool       `json:"needsDocument"`
+	DocumentAttempts       int        `json:"documentAttempts"`
+	DocumentRetryAt        time.Time  `json:"documentRetryAt"`
 }
 type Operation struct {
 	ID, MeetingID, DocumentID, Text string
@@ -175,6 +178,19 @@ func (s *Store) RecoverInterruptedMeetings(ctx context.Context) error {
 	}
 	return nil
 }
+func (s *Store) SetBatchPending(ctx context.Context, id, endpoint, fingerprint string, pending bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.meeting(id)
+	if err != nil {
+		return err
+	}
+	m.BatchPending = pending
+	m.BatchAccountEndpoint = endpoint
+	m.BatchDeviceFingerprint = fingerprint
+	return s.update(m)
+}
+
 func (s *Store) SetCloudMeeting(ctx context.Context, id, endpoint, remoteID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -337,6 +353,7 @@ func (s *Store) AudioChunks(ctx context.Context, meetingID string) ([]AudioChunk
 	}
 	return scanChunks(r), nil
 }
+
 // PendingAudioUploads returns chunks still waiting on a remote copy across
 // every meeting, so an app restart resumes interrupted uploads.
 func (s *Store) PendingAudioUploads(ctx context.Context) ([]AudioChunk, error) {
@@ -353,6 +370,7 @@ func (s *Store) SetAudioChunkState(ctx context.Context, id, state string) error 
 	defer s.mu.Unlock()
 	return s.exec("UPDATE audio_chunks SET state=? WHERE id=?", state, id)
 }
+
 // RecoverAudioChunks settles rows left mid-write by a crash: 'capturing'
 // means the file was sealed before the process stopped only when the next
 // index exists — simpler and safer to treat every interrupted row as

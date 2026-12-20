@@ -689,6 +689,8 @@ func (d *desktop) view(c *ui.Context) {
 			})
 			ui.Spacer(c)
 			switch d.snapshot.TranscriptionStatus {
+			case transcription.ConnectionBatch:
+				components.Text(c, d.tr(c, "batchTranscription")).FontSize(11).FontWeight(500).TextColor(t.Success).SingleLine()
 			case transcription.ConnectionConnecting:
 				ui.Row(c).Padding(3, 10).Radius(999).Border(1, t.Warning).Children(func() {
 					components.Text(c, d.tr(c, "transcriptionConnecting")).FontSize(11).FontWeight(500).TextColor(t.Warning).SingleLine()
@@ -824,6 +826,9 @@ func (d *desktop) recordView(c *ui.Context) {
 				}
 			})
 		})
+		if !d.settings.RealtimeTranscription {
+			components.Text(c, d.tr(c, "batchTranscriptionHint")).FontSize(11).TextColor(t.TextMuted)
+		}
 		ui.Divider(c)
 		microphone := d.settings.CaptureMode != "System audio only"
 		system := d.settings.CaptureMode != "Microphone only"
@@ -1184,6 +1189,8 @@ func (d *desktop) settingsView(c *ui.Context) {
 					}).Trigger.FillWidth().Label(d.tr(c, "audioSources"))
 				})
 				ui.Column(c).Gap(4).Children(func() {
+					components.Checkbox(c.Key("realtime-transcription"), &d.settings.RealtimeTranscription, "").Label(d.tr(c, "realtimeTranscription")).Disabled(d.busy || d.snapshot.State != app.Idle)
+					components.Text(c, d.tr(c, "batchTranscriptionHint")).FontSize(11).TextColor(t.TextMuted)
 					components.Checkbox(c.Key("retain-audio"), &d.settings.RetainFullAudio, "").Label(d.tr(c, "retainFullAudio")).Disabled(d.busy || d.snapshot.State != app.Idle && d.snapshot.State != app.Paused)
 					components.Text(c, d.tr(c, "retainFullAudioHint")).FontSize(11).TextColor(t.TextMuted)
 				})

@@ -23,3 +23,22 @@ func TestRecordingIsReadableBeforeClose(t *testing.T) {
 		t.Fatal("invalid live WAV header")
 	}
 }
+
+func TestMicroBatchSilenceBoundaryAndFinalTail(t *testing.T) {
+	var chunks []ChunkMeta
+	r, err := NewRecorder(t.TempDir(), "meeting", 0, func(meta ChunkMeta) { chunks = append(chunks, meta) }, func(err error) { t.Fatal(err) }, func() string { return "chunk" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.EnableMicroBatch(func() int { return 10000 }); err != nil {
+		t.Fatal(err)
+	}
+	r.Write(make([]byte, 11*1000*pcmBytesPerMS))
+	if len(chunks) != 1 || chunks[0].DurationMS < 10000 || chunks[0].DurationMS > 10100 {
+		t.Fatalf("unexpected chunks: %+v", chunks)
+	}
+	r.Close()
+	if len(chunks) != 2 || chunks[1].StartMS != chunks[0].DurationMS || chunks[1].StartMS+chunks[1].DurationMS != 11000 {
+		t.Fatalf("audio timeline has a gap or overlap: %+v", chunks)
+	}
+}
