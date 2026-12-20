@@ -156,7 +156,7 @@ func TestAuthorizeTranscriptionConfigCompatibility(t *testing.T) {
 	for _, test := range []struct {
 		name              string
 		model             string
-		includeConfig    bool
+		includeConfig     bool
 		wantConfigAbsent bool
 	}{
 		{name: "older server omits config", model: "stt-rt-v5", wantConfigAbsent: true},
@@ -313,6 +313,8 @@ func directTestClient(t *testing.T, provider http.HandlerFunc, backend http.Hand
 func TestStreamAudioThenEnd(t *testing.T) {
 	var ended, synced atomic.Bool
 	var saved atomic.Bool
+	session := directSession()
+	session.Model = "stt-rt-v6"
 	client := directTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer temporary-secret" {
 			t.Error("wrong provider authentication")
@@ -328,7 +330,7 @@ func TestStreamAudioThenEnd(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		if config["model"] != "stt-rt-v5" || config["audio_format"] != "pcm_s16le" || config["sample_rate"] != float64(16000) || config["num_channels"] != float64(1) {
+		if config["model"] != "stt-rt-v6" || config["audio_format"] != "pcm_s16le" || config["sample_rate"] != float64(16000) || config["num_channels"] != float64(1) {
 			t.Errorf("config=%v", config)
 		}
 		kind, data, err := conn.ReadMessage()
@@ -377,7 +379,7 @@ func TestStreamAudioThenEnd(t *testing.T) {
 	audio := make(chan []byte, 1)
 	audio <- []byte{1, 0}
 	close(audio)
-	err := client.Stream(context.Background(), directSession(), audio, func(u transcription.Update) {
+	err := client.Stream(context.Background(), session, audio, func(u transcription.Update) {
 		if len(u.Finals) > 0 {
 			saved.Store(true)
 		}
