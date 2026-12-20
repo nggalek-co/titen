@@ -54,6 +54,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>Titen records your microphone for visible meeting transcription.</string>
+<key>NSAudioCaptureUsageDescription</key><string>Titen captures system audio for visible meeting transcription, including when you use headphones.</string>
 <key>NSScreenCaptureUsageDescription</key><string>Titen records meeting playback for visible transcription, including when you use headphones.</string>
 </dict></plist>
 PLIST
@@ -113,3 +114,4 @@ archive="Titen-${version}-macos-${arch}.zip"
 ditto -c -k --sequesterRsrc --keepParent "$bundle" "dist/$archive"
 (cd dist && shasum -a 256 "$archive" > "$archive.sha256")
 echo "Packaged dist/$archive"
+TITEN_VERSION="$version" TITEN_ARCH="$arch" sh scripts/build-macos-dmg.sh "$bundle"

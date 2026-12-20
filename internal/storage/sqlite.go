@@ -16,17 +16,26 @@ import (
 )
 
 type Meeting struct {
-	CloudEndpoint    string     `json:"cloudEndpoint,omitempty"`
-	CloudMeetingID   string     `json:"cloudMeetingId,omitempty"`
-	ID               string     `json:"id"`
-	Title            string     `json:"title"`
-	CreatedAt        time.Time  `json:"createdAt"`
-	EndedAt          *time.Time `json:"endedAt,omitempty"`
-	InterruptedAt    *time.Time `json:"interruptedAt,omitempty"`
-	DocumentID       string     `json:"documentId"`
-	NeedsDocument    bool       `json:"needsDocument"`
-	DocumentAttempts int        `json:"documentAttempts"`
-	DocumentRetryAt  time.Time  `json:"documentRetryAt"`
+	RecoveryEnabled        bool       `json:"recoveryEnabled,omitempty"`
+	ConfirmedAudioMS       int64      `json:"confirmedAudioMs,omitempty"`
+	RecordedAudioMS        int64      `json:"recordedAudioMs,omitempty"`
+	TranscriptComplete     bool       `json:"transcriptComplete,omitempty"`
+	RecoveryFailed         bool       `json:"recoveryFailed,omitempty"`
+	BatchCloudStarted      bool       `json:"batchCloudStarted,omitempty"`
+	BatchDeviceFingerprint string     `json:"batchDeviceFingerprint,omitempty"`
+	BatchPending           bool       `json:"batchPending,omitempty"`
+	BatchAccountEndpoint   string     `json:"batchAccountEndpoint,omitempty"`
+	CloudEndpoint          string     `json:"cloudEndpoint,omitempty"`
+	CloudMeetingID         string     `json:"cloudMeetingId,omitempty"`
+	ID                     string     `json:"id"`
+	Title                  string     `json:"title"`
+	CreatedAt              time.Time  `json:"createdAt"`
+	EndedAt                *time.Time `json:"endedAt,omitempty"`
+	InterruptedAt          *time.Time `json:"interruptedAt,omitempty"`
+	DocumentID             string     `json:"documentId"`
+	NeedsDocument          bool       `json:"needsDocument"`
+	DocumentAttempts       int        `json:"documentAttempts"`
+	DocumentRetryAt        time.Time  `json:"documentRetryAt"`
 }
 type Operation struct {
 	ID, MeetingID, DocumentID, Text string
@@ -175,6 +184,122 @@ func (s *Store) RecoverInterruptedMeetings(ctx context.Context) error {
 	}
 	return nil
 }
+
+// Prepare the durable recovery record before native capture begins.
+func (s *Store) PrepareRecordingRecovery(ctx context.Context, id, endpoint, fingerprint string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.meeting(id)
+	if err != nil {
+		return err
+	}
+	m.RecoveryEnabled = true
+	m.BatchAccountEndpoint = endpoint
+	m.BatchDeviceFingerprint = fingerprint
+	return s.update(m)
+}
+
+func (s *Store) ConfirmAudioThrough(ctx context.Context, id string, through int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.meeting(id)
+	if err != nil {
+		return err
+	}
+	if through <= m.ConfirmedAudioMS {
+		return nil
+	}
+	m.ConfirmedAudioMS = through
+	return s.update(m)
+}
+
+// Reconcile the sealed local timeline with the confirmed provider prefix.
+// Never infer audio coverage from the end timestamp of a spoken token.
+func (s *Store) ReconcileRecording(ctx context.Context, id string) (Meeting, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.meeting(id)
+	if err != nil {
+		return m, err
+	}
+	rows, err := s.rows("SELECT COALESCE(MAX(start_ms+duration_ms),0) FROM audio_chunks WHERE meeting_id=?", id)
+	if err != nil {
+		return m, err
+	}
+	if len(rows) > 0 {
+		fmt.Sscan(rows[0][0], &m.RecordedAudioMS)
+	}
+	m.TranscriptComplete = m.ConfirmedAudioMS >= m.RecordedAudioMS && !m.BatchPending
+	return m, s.update(m)
+}
+
+func (s *Store) FinishBatchRecovery(ctx context.Context, id string, failed bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.meeting(id)
+	if err != nil {
+		return err
+	}
+	m.BatchPending = false
+	m.RecoveryFailed = failed
+	m.TranscriptComplete = !failed
+	if !failed {
+		m.ConfirmedAudioMS = max(m.ConfirmedAudioMS, m.RecordedAudioMS)
+	}
+	return s.update(m)
+}
+
+func (s *Store) BeginBatchRecovery(ctx context.Context, id, endpoint, fingerprint string, acknowledgedMS int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.meeting(id)
+	if err != nil {
+		return err
+	}
+	if err = s.exec("BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	defer s.exec("ROLLBACK")
+	m.BatchPending = true
+	m.RecoveryFailed = false
+	m.TranscriptComplete = false
+	m.BatchCloudStarted = false
+	m.BatchAccountEndpoint = endpoint
+	m.BatchDeviceFingerprint = fingerprint
+	if err = s.update(m); err != nil {
+		return err
+	}
+	if err = s.exec("UPDATE audio_chunks SET state=CASE WHEN start_ms+duration_ms>? THEN 'local_ready' ELSE 'archived' END WHERE meeting_id=? AND state IN ('archived','local_ready')", acknowledgedMS, id); err != nil {
+		return err
+	}
+	return s.exec("COMMIT")
+}
+
+func (s *Store) SetBatchPending(ctx context.Context, id, endpoint, fingerprint string, pending bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.meeting(id)
+	if err != nil {
+		return err
+	}
+	m.BatchPending = pending
+	m.BatchAccountEndpoint = endpoint
+	m.BatchDeviceFingerprint = fingerprint
+	return s.update(m)
+}
+
+func (s *Store) SetBatchCloudStarted(ctx context.Context, id, endpoint, remoteID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.meeting(id)
+	if err != nil {
+		return err
+	}
+	m.CloudEndpoint, m.CloudMeetingID = endpoint, remoteID
+	m.BatchCloudStarted = true
+	return s.update(m)
+}
+
 func (s *Store) SetCloudMeeting(ctx context.Context, id, endpoint, remoteID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -242,6 +367,13 @@ func (s *Store) AddSegments(ctx context.Context, segs []transcript.Segment) erro
 		return err
 	}
 	defer s.exec("ROLLBACK")
+	if err := s.addSegmentsLocked(segs); err != nil {
+		return err
+	}
+	return s.exec("COMMIT")
+}
+
+func (s *Store) addSegmentsLocked(segs []transcript.Segment) error {
 	for _, v := range segs {
 		if v.MeetingID == "" {
 			return fmt.Errorf("missing meeting ID")
@@ -267,6 +399,50 @@ func (s *Store) AddSegments(ctx context.Context, segs []transcript.Segment) erro
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// MergeBatchSegments replaces only transcript intervals whose audio was
+// successfully processed by the batch provider. Earlier realtime text remains
+// available if a later job is still queued or fails.
+func (s *Store) MergeBatchSegments(ctx context.Context, meetingID string, segs []transcript.Segment, ranges []transcript.TimeRange) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.exec("BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	defer s.exec("ROLLBACK")
+	incoming := make(map[string]bool, len(segs))
+	for _, seg := range segs {
+		incoming[seg.Key()] = true
+	}
+	rows, err := s.rows("SELECT data FROM segments WHERE meeting_id=?", meetingID)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		var seg transcript.Segment
+		if err = json.Unmarshal([]byte(row[0]), &seg); err != nil {
+			return err
+		}
+		if incoming[seg.Key()] {
+			continue
+		}
+		for _, interval := range ranges {
+			if seg.StartMS >= interval.StartMS && seg.EndMS <= interval.EndMS {
+				if err = s.exec("DELETE FROM outbox WHERE id=? AND meeting_id=?", seg.ID, meetingID); err != nil {
+					return err
+				}
+				if err = s.exec("DELETE FROM segments WHERE id=? AND meeting_id=?", seg.ID, meetingID); err != nil {
+					return err
+				}
+				break
+			}
+		}
+	}
+	if err = s.addSegmentsLocked(segs); err != nil {
+		return err
 	}
 	return s.exec("COMMIT")
 }
@@ -337,6 +513,7 @@ func (s *Store) AudioChunks(ctx context.Context, meetingID string) ([]AudioChunk
 	}
 	return scanChunks(r), nil
 }
+
 // PendingAudioUploads returns chunks still waiting on a remote copy across
 // every meeting, so an app restart resumes interrupted uploads.
 func (s *Store) PendingAudioUploads(ctx context.Context) ([]AudioChunk, error) {
@@ -353,6 +530,7 @@ func (s *Store) SetAudioChunkState(ctx context.Context, id, state string) error 
 	defer s.mu.Unlock()
 	return s.exec("UPDATE audio_chunks SET state=? WHERE id=?", state, id)
 }
+
 // RecoverAudioChunks settles rows left mid-write by a crash: 'capturing'
 // means the file was sealed before the process stopped only when the next
 // index exists — simpler and safer to treat every interrupted row as

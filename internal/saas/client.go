@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"titen/internal/transcript"
 
 	"github.com/gorilla/websocket"
 )
@@ -28,6 +29,7 @@ type Client struct {
 	BaseURL           string
 	Token             string
 	HTTP              *http.Client
+	FallbackToBatch   bool
 	dialProvider      func(context.Context, string, http.Header) (*websocket.Conn, *http.Response, error)
 	keepAliveInterval time.Duration
 	syncInterval      time.Duration
@@ -152,6 +154,9 @@ func (c *Client) request(ctx context.Context, method, path string, body, result 
 	}
 	if authorized {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+	if method == http.MethodPost && path == "/api/transcription-sessions" {
+		req.Header.Set("X-Titen-Soniox-Realtime-Model", "stt-rt-v6")
 	}
 	h := http.Client{Timeout: 20 * time.Second}
 	if c.HTTP != nil {
@@ -314,7 +319,7 @@ func (s Session) validateProvider() error {
 	if s.WSURL != "wss://stt-rt.soniox.com/transcribe-websocket" {
 		return errors.New("Titen server returned an untrusted Soniox stream URL; update the backend")
 	}
-	if strings.TrimSpace(s.TemporaryAPIKey) == "" || s.Model != "stt-rt-v5" || s.MaxSessionDurationSeconds < 1 || s.MaxSessionDurationSeconds > 18000 || !s.ExpiresAt.After(time.Now()) || s.ExpiresAt.After(time.Now().Add(time.Hour)) {
+	if strings.TrimSpace(s.TemporaryAPIKey) == "" || (s.Model != "stt-rt-v5" && s.Model != "stt-rt-v6") || s.MaxSessionDurationSeconds < 1 || s.MaxSessionDurationSeconds > 18000 || !s.ExpiresAt.After(time.Now()) || s.ExpiresAt.After(time.Now().Add(time.Hour)) {
 		return errors.New("Titen server returned invalid or expired temporary Soniox credentials; start a new session")
 	}
 	return nil
@@ -379,6 +384,50 @@ func (c *Client) CreateCloudMeeting(ctx context.Context, title string) (string, 
 		return "", errors.New("Titen server returned an invalid meeting")
 	}
 	return result.MeetingID, nil
+}
+
+// CreateBatchMeeting uses a stable meeting ID so retries after a lost response converge.
+func (c *Client) CreateBatchMeeting(ctx context.Context, localID, title string) (string, error) {
+	if len(localID) != 32 {
+		return "", errors.New("invalid local meeting ID")
+	}
+	id := localID[:8] + "-" + localID[8:12] + "-4" + localID[13:16] + "-a" + localID[17:20] + "-" + localID[20:]
+	return c.EnsureBatchMeeting(ctx, id, title)
+}
+
+func (c *Client) EnsureBatchMeeting(ctx context.Context, id, title string) (string, error) {
+	var result struct {
+		MeetingID string `json:"meetingId"`
+	}
+	_, err := c.request(ctx, http.MethodPost, "/api/meetings", map[string]string{"title": title, "meetingId": id}, &result, true)
+	if err != nil {
+		return "", err
+	}
+	if result.MeetingID != id {
+		return "", errors.New("unexpected cloud meeting ID")
+	}
+	return id, nil
+}
+
+func (c *Client) EndBatchMeeting(ctx context.Context, meetingID string) error {
+	var result json.RawMessage
+	_, err := c.request(ctx, http.MethodPatch, "/api/meetings", map[string]string{"meetingId": meetingID}, &result, true)
+	return err
+}
+
+type BatchTranscript struct {
+	CompletedRanges []transcript.TimeRange `json:"completedRanges"`
+	Recording       bool                   `json:"recording"`
+	Segments        []transcript.Segment   `json:"segments"`
+	Pending         int                    `json:"pending"`
+	Failed          int                    `json:"failed"`
+	ChunkMS         int                    `json:"chunkMs"`
+}
+
+func (c *Client) BatchTranscript(ctx context.Context, meetingID string) (BatchTranscript, error) {
+	var result BatchTranscript
+	_, err := c.request(ctx, http.MethodGet, "/api/meetings?meetingId="+url.QueryEscape(meetingID), nil, &result, true)
+	return result, err
 }
 
 func (c *Client) RegisterChunk(ctx context.Context, chunk struct {

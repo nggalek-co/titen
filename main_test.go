@@ -54,7 +54,7 @@ func TestNativeScreens(t *testing.T) {
 	if err := tt.Click("Settings"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("Server endpoint") || !tt.HasText("Sign in with browser") || !tt.HasText("Test microphone for 10 seconds") || !tt.HasText("Language") {
+	if !tt.HasText("Server endpoint") || !tt.HasText("Sign in with browser") || !tt.HasText("Test microphone for 10 seconds") || !tt.HasText("Language") || !tt.HasText("Refresh balance") {
 		t.Fatalf("settings missing: %v", tt.Texts())
 	}
 	saveScreenPNG(t, "docs/screenshots/native-settings.png", tt)
@@ -105,6 +105,13 @@ func TestNativeScreens(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("Server unreachable") {
 		t.Fatalf("down pill missing: %v", tt.Texts())
+	}
+
+	d.endpoint = endpointStatus{health: endpointReady, minutesLeft: 95}
+	d.page = "Settings"
+	tt.Frame()
+	if !tt.HasText("Balance: 1h 35m") {
+		t.Fatalf("balance label missing: %v", tt.Texts())
 	}
 
 	d.page = "Settings"

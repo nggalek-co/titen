@@ -24,6 +24,7 @@ type Update struct {
 	Finals           []transcript.Segment
 	Err              error
 	ConnectionStatus ConnectionStatus
+	ConfirmedAudioMS *int64
 }
 
 type ConnectionStatus uint8
@@ -33,6 +34,7 @@ const (
 	ConnectionConnecting
 	ConnectionConnected
 	ConnectionReconnecting
+	ConnectionBatch
 )
 
 type token struct {
@@ -166,7 +168,7 @@ func (c *Client) stream(ctx context.Context, audio <-chan []byte, notify func(Up
 	}
 	model := c.Model
 	if model == "" {
-		model = "stt-rt-v5"
+		model = "stt-rt-v6"
 	}
 	var samples int64
 	dialer := c.Dialer

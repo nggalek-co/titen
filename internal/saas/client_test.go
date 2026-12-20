@@ -155,19 +155,23 @@ func directSession() Session {
 func TestAuthorizeTranscriptionConfigCompatibility(t *testing.T) {
 	for _, test := range []struct {
 		name             string
+		model            string
 		includeConfig    bool
 		wantConfigAbsent bool
 	}{
-		{name: "older server omits config", wantConfigAbsent: true},
-		{name: "new server may send an empty config", includeConfig: true},
+		{name: "older server omits config", model: "stt-rt-v5", wantConfigAbsent: true},
+		{name: "new server may send an empty config", model: "stt-rt-v6", includeConfig: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("X-Titen-Soniox-Realtime-Model"); got != "stt-rt-v6" {
+					t.Errorf("capability header = %q", got)
+				}
 				response := map[string]any{
 					"sessionId": "s", "meetingId": "m", "reservationId": "r",
 					"wsUrl":           "wss://stt-rt.soniox.com/transcribe-websocket",
 					"temporaryApiKey": "temporary-secret", "expiresAt": time.Now().Add(time.Minute),
-					"maxSessionDurationSeconds": 600, "model": "stt-rt-v5",
+					"maxSessionDurationSeconds": 600, "model": test.model,
 				}
 				if test.includeConfig {
 					response["transcriptionConfig"] = map[string]any{
@@ -180,6 +184,9 @@ func TestAuthorizeTranscriptionConfigCompatibility(t *testing.T) {
 			session, err := (&Client{BaseURL: server.URL, Token: "device-secret"}).Authorize(context.Background(), "tag")
 			if err != nil {
 				t.Fatal(err)
+			}
+			if session.Model != test.model {
+				t.Fatalf("grant model = %q, want %q", session.Model, test.model)
 			}
 			if test.wantConfigAbsent && session.TranscriptionConfig != nil {
 				t.Fatalf("older response config=%+v", session.TranscriptionConfig)
@@ -291,7 +298,7 @@ func directTestClient(t *testing.T, provider http.HandlerFunc, backend http.Hand
 		backend(recorder, r)
 		return recorder.Result(), nil
 	})}, dialProvider: func(ctx context.Context, endpoint string, headers http.Header) (*websocket.Conn, *http.Response, error) {
-		if endpoint != directSession().WSURL {
+		if endpoint != directSession().WSURL && !validReconnectURL(endpoint) {
 			t.Errorf("provider endpoint %q", endpoint)
 		}
 		serverConn, clientConn := net.Pipe()
@@ -306,6 +313,8 @@ func directTestClient(t *testing.T, provider http.HandlerFunc, backend http.Hand
 func TestStreamAudioThenEnd(t *testing.T) {
 	var ended, synced atomic.Bool
 	var saved atomic.Bool
+	session := directSession()
+	session.Model = "stt-rt-v6"
 	client := directTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer temporary-secret" {
 			t.Error("wrong provider authentication")
@@ -321,7 +330,7 @@ func TestStreamAudioThenEnd(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		if config["model"] != "stt-rt-v5" || config["audio_format"] != "pcm_s16le" || config["sample_rate"] != float64(16000) || config["num_channels"] != float64(1) {
+		if config["model"] != "stt-rt-v6" || config["audio_format"] != "pcm_s16le" || config["sample_rate"] != float64(16000) || config["num_channels"] != float64(1) {
 			t.Errorf("config=%v", config)
 		}
 		kind, data, err := conn.ReadMessage()
@@ -370,7 +379,7 @@ func TestStreamAudioThenEnd(t *testing.T) {
 	audio := make(chan []byte, 1)
 	audio <- []byte{1, 0}
 	close(audio)
-	err := client.Stream(context.Background(), directSession(), audio, func(u transcription.Update) {
+	err := client.Stream(context.Background(), session, audio, func(u transcription.Update) {
 		if len(u.Finals) > 0 {
 			saved.Store(true)
 		}
@@ -751,6 +760,187 @@ func TestStreamMeetingStopsWhenRenewalRejectsCredit(t *testing.T) {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.Status != 402 || renewals.Load() != 1 || ends.Load() != 1 {
 		t.Fatalf("renewals=%d ends=%d err=%v", renewals.Load(), ends.Load(), err)
+	}
+}
+
+// A grant reaches its provider-side duration cap (up to five hours) before
+// the renewal lands: the meeting continues on a fresh grant and the audio
+// clock does not reset.
+func TestStreamMeetingGrantCapRenewsAndContinues(t *testing.T) {
+	var connections, renewals atomic.Int32
+	var synced []cloudSegment
+	var mu sync.Mutex
+	client := directTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		connections.Add(1)
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		if _, _, err := conn.ReadMessage(); err != nil {
+			t.Error(err)
+			return
+		}
+		kind, data, err := conn.ReadMessage()
+		if err != nil || kind != websocket.BinaryMessage {
+			t.Errorf("audio=%q kind=%d err=%v", data, kind, err)
+			return
+		}
+		if key == "temporary-secret" {
+			if len(data) != 3200 {
+				t.Errorf("first grant audio bytes=%d", len(data))
+				return
+			}
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"tokens":[{"text":"first","is_final":true,"start_ms":0,"end_ms":20}]}`))
+			// Hold the grant open until the client's duration cap abandons it.
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+		if key != "renewed-key" || string(data) != "\x02\x00" {
+			t.Errorf("renewed key=%q audio=%q", key, data)
+			return
+		}
+		kind, data, err = conn.ReadMessage()
+		if err != nil || kind != websocket.TextMessage || len(data) != 0 {
+			t.Errorf("end=%q kind=%d err=%v", data, kind, err)
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"tokens":[{"text":"second","is_final":true,"start_ms":0,"end_ms":20}],"finished":true}`))
+	}, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/transcription-sessions":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["meetingId"] != "m" {
+				t.Errorf("renewal meeting=%q", body["meetingId"])
+			}
+			renewals.Add(1)
+			s := directSession()
+			s.SessionID = "s2"
+			s.TemporaryAPIKey = "renewed-key"
+			_ = json.NewEncoder(w).Encode(s)
+		case r.URL.Path == "/api/heartbeat":
+			var body struct {
+				Segments []cloudSegment `json:"segments"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			synced = append(synced, body.Segments...)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case strings.HasSuffix(r.URL.Path, "/end"):
+			w.WriteHeader(204)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	})
+	session := directSession()
+	session.MaxSessionDurationSeconds = 1
+	session.ExpiresAt = time.Now().Add(30 * time.Minute)
+	audio := make(chan []byte, 2)
+	audio <- make([]byte, 3200)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	switched := make(chan struct{})
+	finished := make(chan error, 1)
+	go func() {
+		finished <- client.StreamMeeting(ctx, session, audio, nil, func(id string) {
+			if id == "s2" {
+				close(switched)
+			}
+		})
+	}()
+	select {
+	case <-switched:
+	case <-ctx.Done():
+		t.Fatal("grant cap did not trigger a renewal")
+	}
+	audio <- []byte{2, 0}
+	close(audio)
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if connections.Load() != 2 || renewals.Load() != 1 {
+		t.Fatalf("connections=%d renewals=%d", connections.Load(), renewals.Load())
+	}
+	if len(synced) != 2 || synced[0].Text != "first" || synced[1].Text != "second" || synced[1].StartMS != 100 {
+		t.Fatalf("meeting time reset across grant cap: %+v", synced)
+	}
+}
+
+// With local recording enabled (FallbackToBatch), a grant that reaches its
+// duration cap before the renewal lands hands off to batch transcription
+// starting at the last provider-confirmed audio position.
+func TestStreamMeetingGrantCapFallsBackToBatch(t *testing.T) {
+	var renewals atomic.Int32
+	var confirmed atomic.Int64
+	client := directTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		if _, _, err := conn.ReadMessage(); err != nil {
+			t.Error(err)
+			return
+		}
+		kind, data, err := conn.ReadMessage()
+		if err != nil || kind != websocket.BinaryMessage || len(data) != 3200 {
+			t.Errorf("audio=%q kind=%d err=%v", data, kind, err)
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"tokens":[{"text":"done","is_final":true,"start_ms":0,"end_ms":100}],"final_audio_proc_ms":100}`))
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/transcription-sessions":
+			renewals.Add(1)
+			s := directSession()
+			s.SessionID = "s2"
+			s.TemporaryAPIKey = "renewed-key"
+			_ = json.NewEncoder(w).Encode(s)
+		case r.URL.Path == "/api/heartbeat":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case strings.HasSuffix(r.URL.Path, "/end"):
+			w.WriteHeader(204)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	})
+	client.FallbackToBatch = true
+	client.syncInterval = 10 * time.Millisecond
+	session := directSession()
+	session.MaxSessionDurationSeconds = 1
+	session.ExpiresAt = time.Now().Add(30 * time.Minute)
+	audio := make(chan []byte, 1)
+	audio <- make([]byte, 3200)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	err := client.StreamMeeting(ctx, session, audio, func(update transcription.Update) {
+		if update.ConfirmedAudioMS != nil {
+			confirmed.Store(*update.ConfirmedAudioMS)
+		}
+	}, nil)
+	var fallback *BatchFallbackError
+	if !errors.As(err, &fallback) || fallback.AcknowledgedMS != 100 || confirmed.Load() != 100 {
+		t.Fatalf("fallback=%v err=%v confirmed=%d", fallback, err, confirmed.Load())
+	}
+	if renewals.Load() != 0 {
+		t.Fatalf("renewals=%d", renewals.Load())
 	}
 }
 

@@ -136,6 +136,49 @@ func TestFailedFinalizationStaysIncompleteAfterMeetingEnds(t *testing.T) {
 		t.Fatalf("failed finalization looks complete: %+v %v", meetings, err)
 	}
 }
+
+func TestRecoveryTracksProviderCoverageAndFailedBatch(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := s.CreateMeeting(ctx, "Recover recording")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.PrepareRecordingRecovery(ctx, m.ID, "https://titen.test", "device"); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.AddAudioChunk(ctx, AudioChunk{ID: "chunk-1", MeetingID: m.ID, DurationMS: 60_000, Path: "audio.wav", State: "archived"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ConfirmAudioThrough(ctx, m.ID, 40_000); err != nil {
+		t.Fatal(err)
+	}
+	reconciled, err := s.ReconcileRecording(ctx, m.ID)
+	if err != nil || reconciled.RecordedAudioMS != 60_000 || reconciled.ConfirmedAudioMS != 40_000 || reconciled.TranscriptComplete {
+		t.Fatalf("incorrect partial coverage: %+v %v", reconciled, err)
+	}
+	if err = s.BeginBatchRecovery(ctx, m.ID, "https://titen.test", "device", reconciled.ConfirmedAudioMS); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.FinishBatchRecovery(ctx, m.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := s.Meeting(ctx, m.ID)
+	if err != nil || !failed.RecoveryFailed || failed.TranscriptComplete {
+		t.Fatalf("failed recovery state not retained: %+v %v", failed, err)
+	}
+	if err = s.BeginBatchRecovery(ctx, m.ID, "https://titen.test", "device", failed.ConfirmedAudioMS); err != nil {
+		t.Fatal(err)
+	}
+	retrying, err := s.Meeting(ctx, m.ID)
+	if err != nil || !retrying.BatchPending || retrying.RecoveryFailed {
+		t.Fatalf("retry did not clear failure state: %+v %v", retrying, err)
+	}
+}
 func TestRetryPreservesOrderAndMeetingIdentity(t *testing.T) {
 	ctx := context.Background()
 	s, e := Open(":memory:")
@@ -250,5 +293,48 @@ func TestExistingNativeSQLiteDatabase(t *testing.T) {
 	}
 	if err := s.Ack(ctx, "legacy-segment"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestBatchRecoveryKeepsAcknowledgedAudioAndReplacesRecoveredText(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := s.CreateMeeting(ctx, "mixed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err = s.AddAudioChunk(ctx, AudioChunk{ID: NewID(), MeetingID: m.ID, Index: i, StartMS: int64(i * 60000), DurationMS: 60000, State: "archived"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = s.BeginBatchRecovery(ctx, m.ID, "endpoint", "device", 65000); err != nil {
+		t.Fatal(err)
+	}
+	chunks, err := s.AudioChunks(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chunks[0].State != "archived" || chunks[1].State != "local_ready" || chunks[2].State != "local_ready" {
+		t.Fatalf("unexpected recovery ranges %+v", chunks)
+	}
+	first := transcript.Segment{MeetingID: m.ID, Text: "acknowledged", StartMS: 1000, EndMS: 2000}
+	old := transcript.Segment{MeetingID: m.ID, Text: "old", StartMS: 61000, EndMS: 62000}
+	if err = s.AddSegments(ctx, []transcript.Segment{first, old}); err != nil {
+		t.Fatal(err)
+	}
+	replacement := transcript.Segment{MeetingID: m.ID, Text: "replacement", StartMS: 61000, EndMS: 62000, Source: "batch"}
+	for i := 0; i < 2; i++ {
+		if err = s.MergeBatchSegments(ctx, m.ID, []transcript.Segment{replacement}, []transcript.TimeRange{{StartMS: 60000, EndMS: 120000}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	segments, err := s.Segments(ctx, m.ID)
+	if err != nil || len(segments) != 2 || segments[0].Text != "acknowledged" || segments[1].Text != "replacement" {
+		t.Fatalf("unexpected mixed transcript %+v %v", segments, err)
 	}
 }

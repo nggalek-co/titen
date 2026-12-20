@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"os"
 
@@ -21,14 +24,15 @@ func (s *Service) retainOrUpload(ctx context.Context, meetingID string, needsRec
 		}
 		return
 	}
-	go s.uploadMeetingAudio(context.WithoutCancel(ctx), meetingID)
+	go s.uploadMeetingAudio(context.WithoutCancel(ctx), s.client, meetingID)
 }
 
 // uploadMeetingAudio registers each finished chunk, PUTs it to the
 // presigned object URL, preserving the local copy. Failed uploads keep the file and retry on the next
 // app start via ResumeAudioUploads.
-func (s *Service) uploadMeetingAudio(ctx context.Context, meetingID string) {
-	client := s.client
+func (s *Service) uploadMeetingAudio(ctx context.Context, client *saas.Client, meetingID string) {
+	s.uploadMu.Lock()
+	defer s.uploadMu.Unlock()
 	if client == nil {
 		return
 	}
@@ -86,6 +90,10 @@ func (s *Service) uploadChunk(ctx context.Context, client *saas.Client, cloudMee
 	if err != nil {
 		return err
 	}
+	sum := sha256.Sum256(data)
+	if int64(len(data)) != chunk.SizeBytes || hex.EncodeToString(sum[:]) != chunk.Checksum {
+		return fmt.Errorf("local audio chunk failed integrity check")
+	}
 	if err := client.UploadAudio(ctx, registration.UploadURL, data); err != nil {
 		return err
 	}
@@ -111,20 +119,57 @@ func (s *Service) ResumeAudioUploads(ctx context.Context, client *saas.Client) {
 	}
 	s.client = client
 	_ = s.Store.RecoverAudioChunks(ctx)
+	meetings, err := s.Store.Meetings(ctx, "")
+	if err != nil {
+		return
+	}
+	batchIDs := map[string]bool{}
+	for _, meeting := range meetings {
+		if meeting.BatchAccountEndpoint != "" {
+			batchIDs[meeting.ID] = true
+		}
+		sameDevice := meeting.BatchAccountEndpoint == client.BaseURL && meeting.BatchDeviceFingerprint == batchDeviceFingerprint(client)
+		if meeting.RecoveryEnabled && !meeting.BatchPending && !meeting.TranscriptComplete && meeting.InterruptedAt != nil && sameDevice {
+			if err := s.recoverBatchFiles(ctx, meeting.ID); err != nil {
+				slog.Warn("interrupted recording recovery failed", "meeting_id", meeting.ID, "error", err)
+				continue
+			}
+			recovered, err := s.Store.ReconcileRecording(ctx, meeting.ID)
+			if err != nil {
+				continue
+			}
+			if recovered.RecordedAudioMS > recovered.ConfirmedAudioMS {
+				if err = s.Store.BeginBatchRecovery(ctx, meeting.ID, client.BaseURL, batchDeviceFingerprint(client), recovered.ConfirmedAudioMS); err != nil {
+					continue
+				}
+				meeting.BatchPending = true
+			}
+		}
+		if meeting.BatchPending && sameDevice {
+			if err := s.recoverBatchFiles(ctx, meeting.ID); err != nil {
+				slog.Warn("batch file recovery failed", "meeting_id", meeting.ID, "error", err)
+				continue
+			}
+			if _, err := s.Store.ReconcileRecording(ctx, meeting.ID); err != nil {
+				continue
+			}
+			s.startBatchWorker(ctx, client, meeting.ID)
+		}
+	}
 	pending, err := s.Store.PendingAudioUploads(ctx)
 	if err != nil || len(pending) == 0 {
 		return
 	}
 	seen := map[string]bool{}
 	for _, chunk := range pending {
-		if seen[chunk.MeetingID] {
+		if seen[chunk.MeetingID] || batchIDs[chunk.MeetingID] {
 			continue
 		}
 		seen[chunk.MeetingID] = true
 		meetingID := chunk.MeetingID
 		go func() {
 			if err := ctx.Err(); err == nil {
-				s.uploadMeetingAudio(ctx, meetingID)
+				s.uploadMeetingAudio(ctx, client, meetingID)
 			}
 		}()
 	}

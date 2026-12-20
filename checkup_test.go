@@ -53,3 +53,14 @@ func TestRecordingRequiresPassedChecks(t *testing.T) {
 		t.Fatal("passed requirements did not enable recording")
 	}
 }
+
+func TestOfflineRecordingUsesAuthenticatedLocalFallback(t *testing.T) {
+	d := &desktop{audioPhase: audioReady, endpoint: endpointStatus{health: endpointDown, detailKey: "serverUnreachable"}, deviceToken: "token"}
+	if !d.canRecord() {
+		t.Fatal("known device should be able to record offline")
+	}
+	d.deviceToken = ""
+	if d.canRecord() {
+		t.Fatal("unauthenticated device should not record")
+	}
+}
