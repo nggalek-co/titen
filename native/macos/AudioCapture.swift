@@ -34,8 +34,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioD
             try startMicrophone(deviceID: deviceID)
             return
         }
-        if microphone, let deviceID,
-           AVCaptureDevice(uniqueID: deviceID) == nil {
+        if microphone, microphoneDevice(deviceID) == nil {
             throw NSError(domain: "TitenAudio", code: 3, userInfo: [NSLocalizedDescriptionKey: "The selected microphone is unavailable. Reconnect it or choose another microphone in Settings."])
         }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -62,8 +61,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioD
     }
 
     private func startMicrophone(deviceID: String?) throws {
-        let device = deviceID.flatMap { AVCaptureDevice(uniqueID: $0) } ?? (deviceID == nil ? AVCaptureDevice.default(for: .audio) : nil)
-        guard let device, device.hasMediaType(.audio) else {
+        guard let device = microphoneDevice(deviceID) else {
             throw NSError(domain: "TitenAudio", code: 3, userInfo: [NSLocalizedDescriptionKey: "The selected microphone is unavailable. Reconnect it or choose another microphone in Settings."])
         }
         let session = AVCaptureSession()
@@ -185,10 +183,19 @@ struct PermissionStatus: Encodable {
     let systemAudioError: String?
 }
 
+func microphoneDevice(_ deviceID: String?) -> AVCaptureDevice? {
+    let device = deviceID.flatMap { AVCaptureDevice(uniqueID: $0) } ?? (deviceID == nil ? AVCaptureDevice.default(for: .audio) : nil)
+    guard let device, device.hasMediaType(.audio), device.isConnected else { return nil }
+    return device
+}
+
 @main struct AudioMain {
     static func main() async {
         NSApplication.shared.setActivationPolicy(.prohibited)
         signal(SIGPIPE, SIG_IGN)
+        let args = CommandLine.arguments
+        let index = args.firstIndex(of: "--microphone")
+        let deviceID = index.flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
         if CommandLine.arguments.contains("--check-permissions") || CommandLine.arguments.contains("--request-permissions") {
             let request = CommandLine.arguments.contains("--request-permissions")
             if request {
@@ -200,24 +207,29 @@ struct PermissionStatus: Encodable {
                 }
             }
             let status = AVCaptureDevice.authorizationStatus(for: .audio)
-            let microphone = status == .authorized
+            let microphoneAvailable = microphoneDevice(deviceID) != nil
+            let microphone = status == .authorized && microphoneAvailable
             // Check the same API used by Capture.start. A Core Graphics
             // preflight failure alone is not proof that ScreenCaptureKit is denied.
-            var systemAudio = CGPreflightScreenCaptureAccess()
+            var systemAudio = false
+            var systemAudioStatus = "notChecked"
             var systemAudioError: String?
             if !CommandLine.arguments.contains("--microphone-only") {
                 do {
-                    _ = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                    systemAudio = true
+                    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                    systemAudio = !content.displays.isEmpty
+                    systemAudioStatus = systemAudio ? "authorized" : "unavailable"
+                    if !systemAudio { systemAudioError = "No display available for system audio capture." }
                 } catch {
                     systemAudio = false
+                    systemAudioStatus = "notAuthorized"
                     let failure = error as NSError
                     systemAudioError = "\(failure.domain) (\(failure.code)): \(failure.localizedDescription)"
                 }
             }
             let microphoneStatus: String
             switch status {
-            case .authorized: microphoneStatus = "authorized"
+            case .authorized: microphoneStatus = microphoneAvailable ? "authorized" : "unavailable"
             case .denied: microphoneStatus = "denied"
             case .restricted: microphoneStatus = "restricted"
             case .notDetermined: microphoneStatus = "notDetermined"
@@ -227,7 +239,7 @@ struct PermissionStatus: Encodable {
                 microphone: microphone,
                 microphoneStatus: microphoneStatus,
                 systemAudio: systemAudio,
-                systemAudioStatus: systemAudio ? "authorized" : "notAuthorized",
+                systemAudioStatus: systemAudioStatus,
                 systemAudioError: systemAudioError
             )
             if let data = try? JSONEncoder().encode(result) {
@@ -241,9 +253,6 @@ struct PermissionStatus: Encodable {
             if let data = try? JSONSerialization.data(withJSONObject: devices) { FileHandle.standardOutput.write(data) }
             return
         }
-        let args = CommandLine.arguments
-        let index = args.firstIndex(of: "--microphone")
-        let deviceID = index.flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
         let capture = Capture()
         do {
             try await capture.start(deviceID: deviceID)

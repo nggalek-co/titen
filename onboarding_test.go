@@ -92,3 +92,21 @@ func TestOnboardingSettingsPersistence(t *testing.T) {
 		t.Fatal("OnboardingCompleted did not persist in settings.json")
 	}
 }
+
+func TestOnboardingShowsIndividualAudioAvailability(t *testing.T) {
+	d := &desktop{
+		settings: app.Settings{CaptureMode: "Microphone only", Language: "en"},
+		page:     "Record", onboardingOpen: true, audioPhase: audioReady,
+		audioPermissionsKnown: true,
+		audioPermissions: audio.PermissionStatus{
+			Microphone: true, MicrophoneStatus: "authorized", SystemAudioStatus: "unavailable",
+		},
+	}
+	tt := ui.NewTester(testView(d), 1000, 760)
+	if !tt.HasText("Granted") || !tt.HasText("Unavailable") || !tt.HasText("System audio") {
+		t.Fatalf("individual audio status missing: %v", tt.Texts())
+	}
+	if !d.canFinishOnboarding() {
+		t.Fatal("available microphone should satisfy microphone-only mode")
+	}
+}

@@ -4,6 +4,8 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -24,14 +26,11 @@ func TestEncodeFrameMatchesCaptureProtocol(t *testing.T) {
 }
 
 func TestParseSourcesSkipsMonitorsAndFallsBackToName(t *testing.T) {
-	devices, err := parseSources([]byte(`[
-		{"name":"alsa_output.hdmi.monitor","description":"Monitor of HDMI","monitor_source":"alsa_output.hdmi"},
-		{"name":"alsa_input.usb","description":"USB Microphone","monitor_source":""},
-		{"name":"alsa_input.aux"}
-	]`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	devices := parseSources([]pactlSource{
+		{Name: "alsa_output.hdmi.monitor", Description: "Monitor of HDMI", MonitorSource: "alsa_output.hdmi"},
+		{Name: "alsa_input.usb", Description: "USB Microphone"},
+		{Name: "alsa_input.aux"},
+	})
 	if len(devices) != 2 {
 		t.Fatalf("unexpected devices %+v", devices)
 	}
@@ -53,5 +52,33 @@ func TestHasDevice(t *testing.T) {
 func TestSelfTest(t *testing.T) {
 	if err := selfTest(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInspectPermissionsUsesCaptureDevices(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	pactl := `#!/bin/sh
+case "$*" in
+  'get-default-source') echo missing-mic ;;
+  'get-default-sink') echo default-sink ;;
+  '-f json list sources') echo '[{"name":"usb-mic"},{"name":"other-sink.monitor"}]' ;;
+  '-f json list sinks') echo '[{"name":"default-sink","monitor_source":"default-sink.monitor"},{"name":"other-sink","monitor_source":"other-sink.monitor"}]' ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "pactl"), []byte(pactl), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "parec"), []byte("#!/bin/sh\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	defaults := inspectPermissions("")
+	if defaults.Microphone || defaults.SystemAudio {
+		t.Fatalf("unrelated devices passed default check: %+v", defaults)
+	}
+	selected := inspectPermissions("usb-mic")
+	if !selected.Microphone || selected.SystemAudio {
+		t.Fatalf("selected microphone and default monitor checks disagree: %+v", selected)
 	}
 }

@@ -1,8 +1,10 @@
 package audio
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -48,16 +50,8 @@ func inspectPermissions(ctx context.Context, cfg CaptureConfig, request bool) (P
 	if _, err := os.Stat(cfg.HelperPath); err != nil {
 		return PermissionStatus{}, fmt.Errorf("audio helper unavailable: %w", err)
 	}
-	if runtime.GOOS != "darwin" {
-		return PermissionStatus{
-			Microphone:        true,
-			SystemAudio:       true,
-			MicrophoneStatus:  "authorized",
-			SystemAudioStatus: "authorized",
-		}, nil
-	}
 	argument := "--check-permissions"
-	if request {
+	if request && runtime.GOOS == "darwin" {
 		argument = "--request-permissions"
 	}
 	args := []string{argument}
@@ -66,10 +60,17 @@ func inspectPermissions(ctx context.Context, cfg CaptureConfig, request bool) (P
 	} else if cfg.Mode == "System audio only" {
 		args = append(args, "--system-only")
 	}
+	if cfg.MicrophoneID != "" {
+		args = append(args, "--microphone", cfg.MicrophoneID)
+	}
 	cmd := exec.CommandContext(ctx, cfg.HelperPath, args...)
 	configureHelperCommand(cmd)
 	out, err := cmd.Output()
 	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && len(bytes.TrimSpace(exit.Stderr)) > 0 {
+			return PermissionStatus{}, fmt.Errorf("%s", strings.TrimSpace(string(exit.Stderr)))
+		}
 		return PermissionStatus{}, fmt.Errorf("audio permission check failed: %w", err)
 	}
 	var permissions PermissionStatus
@@ -81,15 +82,36 @@ func inspectPermissions(ctx context.Context, cfg CaptureConfig, request bool) (P
 	if cfg.Mode != "System audio only" && !permissions.Microphone {
 		if permissions.MicrophoneStatus == "notDetermined" {
 			missing = append(missing, "Microphone (access not requested yet)")
+		} else if permissions.MicrophoneStatus == "unavailable" {
+			missing = append(missing, "Selected microphone (unavailable)")
 		} else {
 			missing = append(missing, "Microphone")
 		}
 	}
 	if cfg.Mode != "Microphone only" && !permissions.SystemAudio {
-		missing = append(missing, "Screen & System Audio Recording")
+		if runtime.GOOS == "darwin" {
+			missing = append(missing, "Screen & System Audio Recording")
+		} else {
+			missing = append(missing, "System audio")
+		}
 	}
 	if len(missing) > 0 {
-		return permissions, fmt.Errorf("Titen cannot access %s. Request access or enable this Titen build in System Settings > Privacy & Security. If already enabled, restart this build and recheck. Rebuilt apps may need permission approval again", strings.Join(missing, " and "))
+		message := fmt.Sprintf("Titen cannot access %s. %s", strings.Join(missing, " and "), accessHint())
+		if permissions.SystemAudioError != "" {
+			message += " " + permissions.SystemAudioError
+		}
+		return permissions, errors.New(message)
 	}
 	return permissions, nil
+}
+
+func accessHint() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "Request access or enable this Titen build in System Settings > Privacy & Security. If already enabled, restart this build and recheck. Rebuilt apps may need permission approval again"
+	case "windows":
+		return "Check enabled audio devices in Windows Settings > System > Sound. For microphone access, check Privacy & security > Microphone."
+	default:
+		return "Check that the audio server is running and the devices are enabled."
+	}
 }

@@ -42,14 +42,14 @@ type pactlSource struct {
 	MonitorSource string `json:"monitor_source"`
 }
 
-func parseSources(data []byte) ([]device, error) {
-	var sources []pactlSource
-	if err := json.Unmarshal(data, &sources); err != nil {
-		return nil, fmt.Errorf("read PulseAudio source list: %w", err)
-	}
+func isMonitor(source pactlSource) bool {
+	return source.MonitorSource != "" || strings.HasSuffix(source.Name, ".monitor")
+}
+
+func parseSources(sources []pactlSource) []device {
 	devices := make([]device, 0, len(sources))
 	for _, source := range sources {
-		if source.Name == "" || source.MonitorSource != "" || strings.HasSuffix(source.Name, ".monitor") {
+		if source.Name == "" || isMonitor(source) {
 			continue
 		}
 		name := source.Description
@@ -58,7 +58,7 @@ func parseSources(data []byte) ([]device, error) {
 		}
 		devices = append(devices, device{ID: source.Name, Name: name})
 	}
-	return devices, nil
+	return devices
 }
 
 func encodeFrame(source byte, offset time.Duration, samples []int16) []byte {
@@ -77,7 +77,7 @@ func encodeFrame(source byte, offset time.Duration, samples []int16) []byte {
 	return frame
 }
 
-func listSources() ([]device, error) {
+func loadSources() ([]pactlSource, error) {
 	path, err := exec.LookPath("pactl")
 	if err != nil {
 		return nil, errors.New("pactl is unavailable; install pulseaudio-utils")
@@ -90,7 +90,108 @@ func listSources() ([]device, error) {
 		}
 		return nil, fmt.Errorf("list PulseAudio sources: %w", err)
 	}
-	return parseSources(out)
+	var sources []pactlSource
+	if err := json.Unmarshal(out, &sources); err != nil {
+		return nil, fmt.Errorf("read PulseAudio source list: %w", err)
+	}
+	return sources, nil
+}
+
+func listSources() ([]device, error) {
+	sources, err := loadSources()
+	if err != nil {
+		return nil, err
+	}
+	return parseSources(sources), nil
+}
+
+type permissionReport struct {
+	Microphone        bool   `json:"microphone"`
+	SystemAudio       bool   `json:"systemAudio"`
+	MicrophoneStatus  string `json:"microphoneStatus"`
+	SystemAudioStatus string `json:"systemAudioStatus"`
+	SystemAudioError  string `json:"systemAudioError"`
+}
+
+func defaultDevice(kind string) (string, error) {
+	out, err := exec.Command("pactl", "get-default-"+kind).Output()
+	if err != nil {
+		return "", fmt.Errorf("read default audio %s: %w", kind, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func defaultMonitor() (string, error) {
+	sink, err := defaultDevice("sink")
+	if err != nil {
+		return "", err
+	}
+	out, err := exec.Command("pactl", "-f", "json", "list", "sinks").Output()
+	if err != nil {
+		return "", fmt.Errorf("list audio sinks: %w", err)
+	}
+	var sinks []struct {
+		Name          string `json:"name"`
+		MonitorSource string `json:"monitor_source"`
+	}
+	if err := json.Unmarshal(out, &sinks); err != nil {
+		return "", fmt.Errorf("read audio sinks: %w", err)
+	}
+	for _, device := range sinks {
+		if device.Name == sink && device.MonitorSource != "" {
+			return device.MonitorSource, nil
+		}
+	}
+	return "", errors.New("default playback device has no monitor source")
+}
+
+func inspectPermissions(microphone string) permissionReport {
+	var report permissionReport
+	var detail []string
+	capture := true
+	if _, err := exec.LookPath("parec"); err != nil {
+		capture = false
+		detail = append(detail, "parec is unavailable; install pulseaudio-utils")
+	}
+	sources, err := loadSources()
+	if err != nil {
+		detail = append(detail, err.Error())
+	} else {
+		if microphone == "" {
+			microphone, err = defaultDevice("source")
+			if err != nil {
+				detail = append(detail, err.Error())
+			}
+		}
+		monitor, err := defaultMonitor()
+		if err != nil {
+			detail = append(detail, err.Error())
+		}
+		for _, source := range sources {
+			if source.Name == "" {
+				continue
+			}
+			if source.Name == monitor {
+				report.SystemAudio = true
+			}
+			if source.Name == microphone && !isMonitor(source) {
+				report.Microphone = true
+			}
+		}
+	}
+	report.Microphone = report.Microphone && capture
+	report.SystemAudio = report.SystemAudio && capture
+	report.MicrophoneStatus = availability(report.Microphone)
+	report.SystemAudioStatus = availability(report.SystemAudio)
+	report.SystemAudioError = strings.Join(detail, "; ")
+	return report
+}
+
+func availability(ok bool) string {
+	if ok {
+		return "authorized"
+	}
+	return "unavailable"
 }
 
 func listDevices() error {
@@ -243,14 +344,11 @@ func selfTest() error {
 	if decoded[0] != 1 || decoded[1] != -2 || decoded[2] != 32767 || decoded[3] != -32768 {
 		return errors.New("self-test: frame samples did not roundtrip")
 	}
-	devices, err := parseSources([]byte(`[
-		{"name":"alsa_output.built-in.monitor","description":"Monitor of Built-in Audio","monitor_source":"alsa_output.built-in"},
-		{"name":"alsa_input.built-in","description":"Built-in Microphone"},
-		{"name":"alsa_input.aux"}
-	]`))
-	if err != nil {
-		return fmt.Errorf("self-test: %w", err)
-	}
+	devices := parseSources([]pactlSource{
+		{Name: "alsa_output.built-in.monitor", Description: "Monitor of Built-in Audio", MonitorSource: "alsa_output.built-in"},
+		{Name: "alsa_input.built-in", Description: "Built-in Microphone"},
+		{Name: "alsa_input.aux"},
+	})
 	if len(devices) != 2 || devices[0].ID != "alsa_input.built-in" || devices[0].Name != "Built-in Microphone" ||
 		devices[1].ID != "alsa_input.aux" || devices[1].Name != "alsa_input.aux" {
 		return errors.New("self-test: source list did not skip monitors")
@@ -265,12 +363,13 @@ func run() error {
 	systemOnly := fs.Bool("system-only", false, "capture playback")
 	microphone := fs.String("microphone", "", "microphone source name")
 	list := fs.Bool("list-devices", false, "print microphone sources as JSON")
+	check := fs.Bool("check-permissions", false, "print capture permission status as JSON")
 	test := fs.Bool("self-test", false, "check the frame format without audio hardware")
 	if err := fs.Parse(os.Args[1:]); err != nil {
-		return errors.New("Usage: titen-audio [--microphone-only | --system-only] [--microphone source] | --list-devices | --self-test")
+		return errors.New("Usage: titen-audio [--microphone-only | --system-only] [--microphone source] | --check-permissions | --list-devices | --self-test")
 	}
 	if fs.NArg() != 0 {
-		return errors.New("Usage: titen-audio [--microphone-only | --system-only] [--microphone source] | --list-devices | --self-test")
+		return errors.New("Usage: titen-audio [--microphone-only | --system-only] [--microphone source] | --check-permissions | --list-devices | --self-test")
 	}
 	switch {
 	case *test:
@@ -281,6 +380,8 @@ func run() error {
 		return nil
 	case *list:
 		return listDevices()
+	case *check:
+		return json.NewEncoder(os.Stdout).Encode(inspectPermissions(*microphone))
 	case *microphoneOnly && *systemOnly:
 		return errors.New("choose one capture mode")
 	}

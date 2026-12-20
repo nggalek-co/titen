@@ -120,6 +120,37 @@ void list_devices() {
     }
     std::cout << "]\n";
 }
+std::string probe_permission(EDataFlow flow, DWORD options, const std::wstring& endpoint = L"") {
+    try {
+        auto devices = enumerator();
+        ComPtr<IMMDevice> device;
+        HRESULT hr = endpoint.empty()
+            ? devices->GetDefaultAudioEndpoint(flow, eConsole, device.GetAddressOf())
+            : devices->GetDevice(endpoint.c_str(), device.GetAddressOf());
+        if (FAILED(hr)) return "unavailable";
+        DWORD state = 0;
+        if (FAILED(device->GetState(&state)) || state != DEVICE_STATE_ACTIVE) return "unavailable";
+        ComPtr<IAudioClient> client;
+        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf()));
+        if (FAILED(hr)) return hr == E_ACCESSDENIED ? "denied" : "unavailable";
+        MixFormat mix;
+        hr = client->GetMixFormat(&mix.value);
+        if (FAILED(hr)) return "unavailable";
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, options, 0, 0, mix.value, nullptr);
+        if (SUCCEEDED(hr)) return "authorized";
+        return hr == E_ACCESSDENIED ? "denied" : "unavailable";
+    } catch (...) { return "unavailable"; }
+}
+int check_permissions(const std::wstring& microphone) {
+    Apartment apartment;
+    const std::string mic = probe_permission(eCapture, 0, microphone);
+    const std::string system = probe_permission(eRender, AUDCLNT_STREAMFLAGS_LOOPBACK);
+    std::cout << "{\"microphone\":" << (mic == "authorized" ? "true" : "false")
+        << ",\"systemAudio\":" << (system == "authorized" ? "true" : "false")
+        << ",\"microphoneStatus\":" << json(mic)
+        << ",\"systemAudioStatus\":" << json(system) << "}\n";
+    return 0;
+}
 void capture(uint8_t source, std::wstring microphone, Writer& writer) {
     try {
         Apartment apartment; auto devices = enumerator();
@@ -224,16 +255,18 @@ BOOL WINAPI console_stop(DWORD) { stopped = true; return TRUE; }
 }
 int wmain(int argc, wchar_t** argv) {
     try {
-        bool mic = true, system = true; std::wstring microphone;
+        bool mic = true, system = true, checkOnly = false; std::wstring microphone;
         for (int i = 1; i < argc; ++i) {
             std::wstring argument(argv[i]);
             if (argument == L"--self-test" && argc == 2) return titen::self_test();
             if (argument == L"--list-devices" && argc == 2) { list_devices(); return 0; }
-            if (argument == L"--microphone-only") system = false;
+            if (argument == L"--check-permissions" || argument == L"--request-permissions") checkOnly = true;
+            else if (argument == L"--microphone-only") system = false;
             else if (argument == L"--system-only") mic = false;
             else if (argument == L"--microphone" && i + 1 < argc) microphone = argv[++i];
-            else throw std::runtime_error("Usage: titen-audio [--microphone-only | --system-only] [--microphone endpoint-id] | --list-devices | --self-test");
+            else throw std::runtime_error("Usage: titen-audio [--microphone-only | --system-only] [--microphone endpoint-id] | --check-permissions | --list-devices | --self-test");
         }
+        if (checkOnly) return check_permissions(microphone);
         if (!mic && !system) throw std::runtime_error("Choose one capture mode");
         _setmode(_fileno(stdout), _O_BINARY); SetConsoleCtrlHandler(console_stop, TRUE);
         Writer writer;

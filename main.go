@@ -512,7 +512,7 @@ func (d *desktop) requestAudioPermission(mode string) {
 	generation := d.audioCheckGeneration
 	d.audioPhase = audioChecking
 	d.audioCheck = locales.T("checkupRunning")
-	cfg := audio.CaptureConfig{HelperPath: d.settings.HelperPath, Mode: mode}
+	cfg := audio.CaptureConfig{HelperPath: d.settings.HelperPath, MicrophoneID: d.settings.MicrophoneID, Mode: mode}
 	d.tasks.Add(1)
 	go func() {
 		defer d.tasks.Done()
@@ -525,7 +525,7 @@ func (d *desktop) requestAudioPermission(mode string) {
 				return
 			}
 			d.audioPermissions = perms
-			d.audioPermissionsKnown = true
+			d.audioPermissionsKnown = perms.MicrophoneStatus != "" || perms.SystemAudioStatus != ""
 			if mode != d.settings.CaptureMode {
 				d.checkAudio()
 				return
@@ -545,7 +545,7 @@ func (d *desktop) checkAudio() {
 	generation := d.audioCheckGeneration
 	d.audioPhase = audioChecking
 	d.audioCheck = locales.T("checkupRunning")
-	cfg := audio.CaptureConfig{HelperPath: d.settings.HelperPath, Mode: d.settings.CaptureMode}
+	cfg := audio.CaptureConfig{HelperPath: d.settings.HelperPath, MicrophoneID: d.settings.MicrophoneID, Mode: d.settings.CaptureMode}
 	d.tasks.Add(1)
 	go func() {
 		defer d.tasks.Done()
@@ -557,10 +557,8 @@ func (d *desktop) checkAudio() {
 			if generation != d.audioCheckGeneration {
 				return
 			}
-			if perms.MicrophoneStatus != "" || perms.SystemAudioStatus != "" {
-				d.audioPermissions = perms
-				d.audioPermissionsKnown = true
-			}
+			d.audioPermissions = perms
+			d.audioPermissionsKnown = perms.MicrophoneStatus != "" || perms.SystemAudioStatus != ""
 			d.audioPhase = audioReady
 			d.audioCheck = locales.T("checkupAudioReady")
 			if err != nil {
@@ -740,8 +738,11 @@ func (d *desktop) view(c *ui.Context) {
 						components.Button(c, d.tr(c, "checkupAgain"), components.ButtonSecondary).Disabled(d.audioPhase == audioChecking).OnClick(d.probe)
 						if d.audioPermissionGated {
 							components.Button(c, d.tr(c, "checkupRequestAccess"), components.ButtonSecondary).Disabled(d.audioPhase == audioChecking).OnClick(d.requestAudioAccess)
+						}
+						system := d.settings.CaptureMode == "System audio only" || (d.audioPermissionsKnown && d.audioPermissions.Microphone && d.settings.CaptureMode != "Microphone only")
+						if url := d.audioSettingsLink(system); url != "" {
 							components.Button(c, d.tr(c, "checkupPermissions"), components.ButtonSecondary).OnClick(func() {
-								_ = mygo.Shell.OpenExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+								_ = mygo.Shell.OpenExternal(url)
 							})
 						}
 					})
@@ -791,6 +792,22 @@ func (d *desktop) view(c *ui.Context) {
 	}
 }
 
+func (d *desktop) audioSettingsLink(system bool) string {
+	switch runtime.GOOS {
+	case "darwin":
+		if system {
+			return "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+		}
+		return "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+	case "windows":
+		if system {
+			return "ms-settings:sound"
+		}
+		return "ms-settings:privacy-microphone"
+	}
+	return ""
+}
+
 func (d *desktop) permissionStatusLabel(c *ui.Context, granted bool, status string) string {
 	if d.audioPhase == audioChecking {
 		return d.tr(c, "onboardingStatusChecking")
@@ -805,6 +822,10 @@ func (d *desktop) permissionStatusLabel(c *ui.Context, granted bool, status stri
 		return d.tr(c, "onboardingStatusDenied")
 	case "restricted":
 		return d.tr(c, "onboardingStatusRestricted")
+	case "unavailable":
+		return d.tr(c, "onboardingStatusUnavailable")
+	case "notChecked", "":
+		return d.tr(c, "onboardingStatusUnchecked")
 	default:
 		return d.tr(c, "onboardingStatusMissing")
 	}
@@ -812,14 +833,10 @@ func (d *desktop) permissionStatusLabel(c *ui.Context, granted bool, status stri
 
 func (d *desktop) onboardingView(c *ui.Context) {
 	t := c.Theme()
-	micGranted := d.audioPhase == audioReady || (d.audioPermissionsKnown && d.audioPermissions.Microphone)
-	sysGranted := d.audioPhase == audioReady || (d.audioPermissionsKnown && d.audioPermissions.SystemAudio)
+	micGranted := d.audioPermissionsKnown && d.audioPermissions.Microphone
+	sysGranted := d.audioPermissionsKnown && d.audioPermissions.SystemAudio
 	micStatus := d.audioPermissions.MicrophoneStatus
 	sysStatus := d.audioPermissions.SystemAudioStatus
-	if !d.audioPermissionGated {
-		micGranted = true
-		sysGranted = true
-	}
 
 	ui.Scroll(c.Key("onboarding")).Grow(1).FillWidth().Padding(28, 32).Gap(16).Children(func() {
 		ui.Column(c).FillWidth().Gap(6).Children(func() {
@@ -848,15 +865,19 @@ func (d *desktop) onboardingView(c *ui.Context) {
 					components.Text(c, d.permissionStatusLabel(c, micGranted, micStatus)).FontSize(11).FontWeight(600).TextColor(badgeColor)
 				})
 			})
-			if d.audioPermissionGated {
+			if d.audioPermissionGated || d.audioSettingsLink(false) != "" {
 				ui.Row(c).Gap(8).Wrap().Children(func() {
-					components.Button(c.Key("onboard-req-mic"), d.tr(c, "onboardingRequestMic"), components.ButtonSecondary).
-						Disabled(d.audioPhase == audioChecking).
-						OnClick(func() { d.requestAudioPermission("Microphone only") })
-					components.Button(c.Key("onboard-open-mic"), d.tr(c, "onboardingOpenSettings"), components.ButtonSecondary).
-						OnClick(func() {
-							_ = mygo.Shell.OpenExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
-						})
+					if d.audioPermissionGated {
+						components.Button(c.Key("onboard-req-mic"), d.tr(c, "onboardingRequestMic"), components.ButtonSecondary).
+							Disabled(d.audioPhase == audioChecking).
+							OnClick(func() { d.requestAudioPermission("Microphone only") })
+					}
+					if url := d.audioSettingsLink(false); url != "" {
+						components.Button(c.Key("onboard-open-mic"), d.tr(c, "onboardingOpenSettings"), components.ButtonSecondary).
+							OnClick(func() {
+								_ = mygo.Shell.OpenExternal(url)
+							})
+					}
 				})
 			}
 		})
@@ -867,8 +888,12 @@ func (d *desktop) onboardingView(c *ui.Context) {
 					components.Icon(c, lucide.Volume2()).Size(16, 16)
 				})
 				ui.Column(c).Grow(1).Gap(2).Children(func() {
-					components.Text(c, d.tr(c, "onboardingSystemTitle")).FontSize(14).FontWeight(600)
-					components.Text(c, d.tr(c, "onboardingSystemDesc")).FontSize(12).TextColor(t.TextMuted)
+					title, description := "onboardingSystemTitle", "onboardingSystemDesc"
+					if !d.audioPermissionGated {
+						title, description = "onboardingPlaybackTitle", "onboardingPlaybackDesc"
+					}
+					components.Text(c, d.tr(c, title)).FontSize(14).FontWeight(600)
+					components.Text(c, d.tr(c, description)).FontSize(12).TextColor(t.TextMuted)
 				})
 				badgeColor := t.Warning
 				if sysGranted {
@@ -882,14 +907,20 @@ func (d *desktop) onboardingView(c *ui.Context) {
 			})
 			if d.audioPermissionGated {
 				components.Text(c, d.tr(c, "onboardingRestartNote")).FontSize(11).TextColor(t.TextMuted)
+			}
+			if d.audioPermissionGated || d.audioSettingsLink(true) != "" {
 				ui.Row(c).Gap(8).Wrap().Children(func() {
-					components.Button(c.Key("onboard-req-sys"), d.tr(c, "onboardingRequestSystem"), components.ButtonSecondary).
-						Disabled(d.audioPhase == audioChecking).
-						OnClick(func() { d.requestAudioPermission("System audio only") })
-					components.Button(c.Key("onboard-open-sys"), d.tr(c, "onboardingOpenSettings"), components.ButtonSecondary).
-						OnClick(func() {
-							_ = mygo.Shell.OpenExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-						})
+					if d.audioPermissionGated {
+						components.Button(c.Key("onboard-req-sys"), d.tr(c, "onboardingRequestSystem"), components.ButtonSecondary).
+							Disabled(d.audioPhase == audioChecking).
+							OnClick(func() { d.requestAudioPermission("System audio only") })
+					}
+					if url := d.audioSettingsLink(true); url != "" {
+						components.Button(c.Key("onboard-open-sys"), d.tr(c, "onboardingOpenSettings"), components.ButtonSecondary).
+							OnClick(func() {
+								_ = mygo.Shell.OpenExternal(url)
+							})
+					}
 				})
 			}
 		})
