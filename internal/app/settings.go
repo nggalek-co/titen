@@ -18,7 +18,8 @@ type Settings struct {
 	Language             string `json:"language"`
 	BatchOnly            bool   `json:"batch_only,omitempty"`
 	// RetainFullAudio enables recovery uploads in live mode. Local recording is always on.
-	RetainFullAudio bool `json:"retain_full_audio,omitempty"`
+	RetainFullAudio     bool `json:"retain_full_audio,omitempty"`
+	OnboardingCompleted bool `json:"onboarding_completed,omitempty"`
 }
 
 func LoadSettings(dir string) (Settings, error) {

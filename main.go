@@ -85,8 +85,11 @@ type noticeAction struct {
 type desktop struct {
 	audioCheck                             string
 	audioPhase                             audioCheckPhase
+	audioPermissions                       audio.PermissionStatus
+	audioPermissionsKnown                  bool
 	audioCheckGeneration                   uint64
 	endpointGeneration                     uint64
+	onboardingOpen                         bool
 	win                                    *mygo.Window
 	shell                                  *sidebar.Shell
 	tray                                   *mygo.Tray
@@ -497,6 +500,10 @@ func (d *desktop) checkAccount() {
 }
 
 func (d *desktop) requestAudioAccess() {
+	d.requestAudioPermission(d.settings.CaptureMode)
+}
+
+func (d *desktop) requestAudioPermission(mode string) {
 	if d.audioPhase == audioChecking {
 		return
 	}
@@ -504,16 +511,22 @@ func (d *desktop) requestAudioAccess() {
 	generation := d.audioCheckGeneration
 	d.audioPhase = audioChecking
 	d.audioCheck = locales.T("checkupRunning")
-	cfg := audio.CaptureConfig{HelperPath: d.settings.HelperPath, Mode: d.settings.CaptureMode}
+	cfg := audio.CaptureConfig{HelperPath: d.settings.HelperPath, Mode: mode}
 	d.tasks.Add(1)
 	go func() {
 		defer d.tasks.Done()
 		ctx, cancel := context.WithTimeout(d.root, time.Minute)
 		defer cancel()
-		err := audio.RequestPermissions(ctx, cfg)
+		perms, err := audio.RequestPermissionsStatus(ctx, cfg)
 		slog.Info("audio permission request completed", "mode", cfg.Mode, "error", err)
 		d.win.Update(func() {
 			if generation != d.audioCheckGeneration {
+				return
+			}
+			d.audioPermissions = perms
+			d.audioPermissionsKnown = true
+			if mode != d.settings.CaptureMode {
+				d.checkAudio()
 				return
 			}
 			if err != nil {
@@ -537,11 +550,15 @@ func (d *desktop) checkAudio() {
 		defer d.tasks.Done()
 		ctx, cancel := context.WithTimeout(d.root, 10*time.Second)
 		defer cancel()
-		err := audio.CheckPermissions(ctx, cfg)
+		perms, err := audio.InspectPermissions(ctx, cfg)
 		slog.Info("audio startup check completed", "mode", cfg.Mode, "error", err)
 		d.win.Update(func() {
 			if generation != d.audioCheckGeneration {
 				return
+			}
+			if perms.MicrophoneStatus != "" || perms.SystemAudioStatus != "" {
+				d.audioPermissions = perms
+				d.audioPermissionsKnown = true
 			}
 			d.audioPhase = audioReady
 			d.audioCheck = locales.T("checkupAudioReady")
@@ -551,6 +568,34 @@ func (d *desktop) checkAudio() {
 			}
 		})
 	}()
+}
+
+func (d *desktop) canFinishOnboarding() bool {
+	return d.audioPhase == audioReady
+}
+
+func (d *desktop) finishOnboarding() {
+	if !d.canFinishOnboarding() {
+		d.warn("onboardingRequirementsHint")
+		return
+	}
+	cfg := d.settings
+	cfg.OnboardingCompleted = true
+	if d.dir == "" {
+		d.settings = cfg
+		d.onboardingOpen = false
+		return
+	}
+	d.async(func() error {
+		if err := app.SaveSettings(d.dir, cfg); err != nil {
+			return err
+		}
+		d.win.Update(func() {
+			d.settings = cfg
+			d.onboardingOpen = false
+		})
+		return nil
+	})
 }
 
 func formatMinutes(min int) string {
@@ -643,7 +688,7 @@ func (d *desktop) nav(c *ui.Context) {
 				}
 				for _, item := range items {
 					it := item
-					if components.SidebarItem(c, it.label, it.icon, active == it.key).Clicked() {
+					if components.SidebarItem(c, it.label, it.icon, !d.onboardingOpen && active == it.key).Clicked() && !d.onboardingOpen {
 						if it.key == "History" {
 							d.history()
 						} else {
@@ -662,6 +707,10 @@ func (d *desktop) view(c *ui.Context) {
 	c.OnShortcut(ui.Cmd, ui.KeyW, d.win.Hide)
 	t := c.Theme()
 	ui.Column(c).Fill().Padding(sidebar.HeaderHeight(c), 0, 0, 0).Children(func() {
+		if d.onboardingOpen {
+			d.onboardingView(c)
+			return
+		}
 		if d.microphoneTesting {
 			ui.Row(c).Padding(10, 24).Gap(10).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
 				ui.Box(c).Size(8, 8).Radius(999).Background(t.Warning)
@@ -739,6 +788,155 @@ func (d *desktop) view(c *ui.Context) {
 	if d.update != nil {
 		ui.Modal(c, &d.updateOpen, func() { d.updateDialog(c) })
 	}
+}
+
+func (d *desktop) permissionStatusLabel(c *ui.Context, granted bool, status string) string {
+	if d.audioPhase == audioChecking {
+		return d.tr(c, "onboardingStatusChecking")
+	}
+	if granted {
+		return d.tr(c, "onboardingStatusGranted")
+	}
+	switch status {
+	case "notDetermined":
+		return d.tr(c, "onboardingStatusNotRequested")
+	case "denied":
+		return d.tr(c, "onboardingStatusDenied")
+	case "restricted":
+		return d.tr(c, "onboardingStatusRestricted")
+	default:
+		return d.tr(c, "onboardingStatusMissing")
+	}
+}
+
+func (d *desktop) onboardingView(c *ui.Context) {
+	t := c.Theme()
+	micGranted := d.audioPhase == audioReady || (d.audioPermissionsKnown && d.audioPermissions.Microphone)
+	sysGranted := d.audioPhase == audioReady || (d.audioPermissionsKnown && d.audioPermissions.SystemAudio)
+	micStatus := d.audioPermissions.MicrophoneStatus
+	sysStatus := d.audioPermissions.SystemAudioStatus
+	if runtime.GOOS != "darwin" {
+		micGranted = true
+		sysGranted = true
+	}
+
+	ui.Scroll(c.Key("onboarding")).Grow(1).FillWidth().Padding(28, 32).Gap(16).Children(func() {
+		ui.Column(c).FillWidth().Gap(6).Children(func() {
+			components.Text(c, d.tr(c, "onboardingTitle")).FontSize(22).Bold()
+			components.Text(c, d.tr(c, "onboardingSubtitle")).FontSize(13).TextColor(t.TextMuted)
+		})
+
+		d.alertBand(c)
+
+		surfaceCard(c, func() {
+			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Size(32, 32).Radius(t.Radius).Border(1, t.Border).Center().Children(func() {
+					components.Icon(c, lucide.Mic()).Size(16, 16)
+				})
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					components.Text(c, d.tr(c, "onboardingMicTitle")).FontSize(14).FontWeight(600)
+					components.Text(c, d.tr(c, "onboardingMicDesc")).FontSize(12).TextColor(t.TextMuted)
+				})
+				badgeColor := t.Warning
+				if micGranted {
+					badgeColor = t.Success
+				} else if micStatus == "denied" || micStatus == "restricted" {
+					badgeColor = t.Danger
+				}
+				ui.Row(c).Padding(4, 10).Radius(999).Border(1, badgeColor).Children(func() {
+					components.Text(c, d.permissionStatusLabel(c, micGranted, micStatus)).FontSize(11).FontWeight(600).TextColor(badgeColor)
+				})
+			})
+			if runtime.GOOS == "darwin" {
+				ui.Row(c).Gap(8).Wrap().Children(func() {
+					components.Button(c.Key("onboard-req-mic"), d.tr(c, "onboardingRequestMic"), components.ButtonSecondary).
+						Disabled(d.audioPhase == audioChecking).
+						OnClick(func() { d.requestAudioPermission("Microphone only") })
+					components.Button(c.Key("onboard-open-mic"), d.tr(c, "onboardingOpenSettings"), components.ButtonSecondary).
+						OnClick(func() {
+							_ = mygo.Shell.OpenExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+						})
+				})
+			}
+		})
+
+		surfaceCard(c, func() {
+			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Size(32, 32).Radius(t.Radius).Border(1, t.Border).Center().Children(func() {
+					components.Icon(c, lucide.Volume2()).Size(16, 16)
+				})
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					components.Text(c, d.tr(c, "onboardingSystemTitle")).FontSize(14).FontWeight(600)
+					components.Text(c, d.tr(c, "onboardingSystemDesc")).FontSize(12).TextColor(t.TextMuted)
+				})
+				badgeColor := t.Warning
+				if sysGranted {
+					badgeColor = t.Success
+				} else if d.audioPermissionsKnown && !sysGranted && d.audioPhase == audioFailed {
+					badgeColor = t.Danger
+				}
+				ui.Row(c).Padding(4, 10).Radius(999).Border(1, badgeColor).Children(func() {
+					components.Text(c, d.permissionStatusLabel(c, sysGranted, sysStatus)).FontSize(11).FontWeight(600).TextColor(badgeColor)
+				})
+			})
+			if runtime.GOOS == "darwin" {
+				components.Text(c, d.tr(c, "onboardingRestartNote")).FontSize(11).TextColor(t.TextMuted)
+				ui.Row(c).Gap(8).Wrap().Children(func() {
+					components.Button(c.Key("onboard-req-sys"), d.tr(c, "onboardingRequestSystem"), components.ButtonSecondary).
+						Disabled(d.audioPhase == audioChecking).
+						OnClick(func() { d.requestAudioPermission("System audio only") })
+					components.Button(c.Key("onboard-open-sys"), d.tr(c, "onboardingOpenSettings"), components.ButtonSecondary).
+						OnClick(func() {
+							_ = mygo.Shell.OpenExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+						})
+				})
+			}
+		})
+
+		surfaceCard(c, func() {
+			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Size(32, 32).Radius(t.Radius).Border(1, t.Border).Center().Children(func() {
+					components.Icon(c, lucide.KeyRound()).Size(16, 16)
+				})
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					components.Text(c, d.tr(c, "onboardingAccountTitle")).FontSize(14).FontWeight(600)
+					components.Text(c, d.tr(c, "onboardingAccountDesc")).FontSize(12).TextColor(t.TextMuted)
+				})
+				statusText := d.tr(c, "notSignedIn")
+				badgeColor := t.TextMuted
+				if d.deviceToken != "" {
+					statusText = d.tr(c, "signedIn")
+					badgeColor = t.Success
+				}
+				ui.Row(c).Padding(4, 10).Radius(999).Border(1, badgeColor).Children(func() {
+					components.Text(c, statusText).FontSize(11).FontWeight(600).TextColor(badgeColor)
+				})
+			})
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+				components.Button(c.Key("onboard-signin"), d.tr(c, "signInBrowser"), components.ButtonSecondary).
+					Disabled(d.busy || d.deviceToken != "").
+					OnClick(d.connectAccount)
+				if d.deviceCode != "" {
+					components.Text(c, d.trf(c, "approveCode", map[string]any{"code": d.deviceCode})).FontSize(12).FontWeight(600)
+				}
+			})
+		})
+
+		if d.audioPhase == audioFailed && d.audioCheck != "" {
+			components.Text(c, d.audioCheck).FontSize(12).TextColor(t.Danger)
+		} else if !d.canFinishOnboarding() {
+			components.Text(c, d.tr(c, "onboardingRequirementsHint")).FontSize(12).TextColor(t.TextMuted)
+		}
+
+		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Justify(ui.End).Wrap().Children(func() {
+			components.Button(c.Key("onboard-recheck"), d.tr(c, "onboardingRecheck"), components.ButtonSecondary).
+				Disabled(d.audioPhase == audioChecking).
+				OnClick(d.probe)
+			components.Button(c.Key("onboard-continue"), d.tr(c, "onboardingContinue"), components.ButtonPrimary).
+				Disabled(!d.canFinishOnboarding() || d.busy).
+				OnClick(d.finishOnboarding)
+		})
+	})
 }
 
 // updateDialog offers the release the startup check found: the build for this
@@ -1519,7 +1717,7 @@ func main() {
 		os.Exit(1)
 	}
 	endpoint := cfg.ServerEndpoint
-	d := &desktop{service: app.NewService(store), store: store, dir: dir, settings: cfg, endpointInput: endpoint, page: "Record", root: ctx, cancel: cancel, microphone: "System default"}
+	d := &desktop{service: app.NewService(store), store: store, dir: dir, settings: cfg, endpointInput: endpoint, page: "Record", onboardingOpen: !cfg.OnboardingCompleted, root: ctx, cancel: cancel, microphone: "System default"}
 	d.service.RecordingsDir = filepath.Join(dir, "recordings")
 	// Keychain calls never run on the main thread: a stalled securityd reply
 	// would freeze startup before the window opens and block every quit.

@@ -11,23 +11,50 @@ import (
 	"strings"
 )
 
+// PermissionStatus captures structured OS audio permission state.
+type PermissionStatus struct {
+	Microphone        bool   `json:"microphone"`
+	SystemAudio       bool   `json:"systemAudio"`
+	MicrophoneStatus  string `json:"microphoneStatus"`
+	SystemAudioStatus string `json:"systemAudioStatus"`
+	SystemAudioError  string `json:"systemAudioError"`
+}
+
 // CheckPermissions inspects access without starting capture. ScreenCaptureKit may
 // show a macOS consent prompt when system audio access has not been granted.
 func CheckPermissions(ctx context.Context, cfg CaptureConfig) error {
-	return checkPermissions(ctx, cfg, false)
+	_, err := inspectPermissions(ctx, cfg, false)
+	return err
 }
 
 // RequestPermissions asks macOS for consent after an explicit user action.
 func RequestPermissions(ctx context.Context, cfg CaptureConfig) error {
-	return checkPermissions(ctx, cfg, true)
+	_, err := inspectPermissions(ctx, cfg, true)
+	return err
 }
 
-func checkPermissions(ctx context.Context, cfg CaptureConfig, request bool) error {
+// InspectPermissions returns structured permission state without prompting where supported.
+func InspectPermissions(ctx context.Context, cfg CaptureConfig) (PermissionStatus, error) {
+	return inspectPermissions(ctx, cfg, false)
+}
+
+// RequestPermissionsStatus asks macOS for consent after an explicit user action
+// and returns the resulting structured permission state.
+func RequestPermissionsStatus(ctx context.Context, cfg CaptureConfig) (PermissionStatus, error) {
+	return inspectPermissions(ctx, cfg, true)
+}
+
+func inspectPermissions(ctx context.Context, cfg CaptureConfig, request bool) (PermissionStatus, error) {
 	if _, err := os.Stat(cfg.HelperPath); err != nil {
-		return fmt.Errorf("audio helper unavailable: %w", err)
+		return PermissionStatus{}, fmt.Errorf("audio helper unavailable: %w", err)
 	}
 	if runtime.GOOS != "darwin" {
-		return nil
+		return PermissionStatus{
+			Microphone:        true,
+			SystemAudio:       true,
+			MicrophoneStatus:  "authorized",
+			SystemAudioStatus: "authorized",
+		}, nil
 	}
 	argument := "--check-permissions"
 	if request {
@@ -43,17 +70,11 @@ func checkPermissions(ctx context.Context, cfg CaptureConfig, request bool) erro
 	configureHelperCommand(cmd)
 	out, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("audio permission check failed: %w", err)
+		return PermissionStatus{}, fmt.Errorf("audio permission check failed: %w", err)
 	}
-	var permissions struct {
-		Microphone        bool   `json:"microphone"`
-		SystemAudio       bool   `json:"systemAudio"`
-		MicrophoneStatus  string `json:"microphoneStatus"`
-		SystemAudioStatus string `json:"systemAudioStatus"`
-		SystemAudioError  string `json:"systemAudioError"`
-	}
+	var permissions PermissionStatus
 	if err := json.Unmarshal(out, &permissions); err != nil {
-		return fmt.Errorf("invalid audio permission response: %w", err)
+		return PermissionStatus{}, fmt.Errorf("invalid audio permission response: %w", err)
 	}
 	slog.Info("audio permissions checked", "requested", request, "mode", cfg.Mode, "microphone", permissions.MicrophoneStatus, "system_audio", permissions.SystemAudioStatus, "system_audio_error", permissions.SystemAudioError)
 	var missing []string
@@ -68,7 +89,7 @@ func checkPermissions(ctx context.Context, cfg CaptureConfig, request bool) erro
 		missing = append(missing, "Screen & System Audio Recording")
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("Titen cannot access %s. Request access or enable this Titen build in System Settings > Privacy & Security. If already enabled, restart this build and recheck. Rebuilt apps may need permission approval again", strings.Join(missing, " and "))
+		return permissions, fmt.Errorf("Titen cannot access %s. Request access or enable this Titen build in System Settings > Privacy & Security. If already enabled, restart this build and recheck. Rebuilt apps may need permission approval again", strings.Join(missing, " and "))
 	}
-	return nil
+	return permissions, nil
 }
