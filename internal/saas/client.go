@@ -153,6 +153,9 @@ func (c *Client) request(ctx context.Context, method, path string, body, result 
 	if authorized {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
+	if method == http.MethodPost && path == "/api/transcription-sessions" {
+		req.Header.Set("X-Titen-Soniox-Realtime-Model", "stt-rt-v6")
+	}
 	h := http.Client{Timeout: 20 * time.Second}
 	if c.HTTP != nil {
 		h = *c.HTTP
@@ -314,7 +317,7 @@ func (s Session) validateProvider() error {
 	if s.WSURL != "wss://stt-rt.soniox.com/transcribe-websocket" {
 		return errors.New("Titen server returned an untrusted Soniox stream URL; update the backend")
 	}
-	if strings.TrimSpace(s.TemporaryAPIKey) == "" || s.Model != "stt-rt-v5" || s.MaxSessionDurationSeconds < 1 || s.MaxSessionDurationSeconds > 18000 || !s.ExpiresAt.After(time.Now()) || s.ExpiresAt.After(time.Now().Add(time.Hour)) {
+	if strings.TrimSpace(s.TemporaryAPIKey) == "" || (s.Model != "stt-rt-v5" && s.Model != "stt-rt-v6") || s.MaxSessionDurationSeconds < 1 || s.MaxSessionDurationSeconds > 18000 || !s.ExpiresAt.After(time.Now()) || s.ExpiresAt.After(time.Now().Add(time.Hour)) {
 		return errors.New("Titen server returned invalid or expired temporary Soniox credentials; start a new session")
 	}
 	return nil
