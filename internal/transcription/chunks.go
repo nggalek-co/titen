@@ -43,21 +43,22 @@ type Recorder struct {
 	failed    func(error)
 	newID     func() string
 
-	file       *os.File
-	name       string
-	index      int
-	startMS    int64
-	written    int64  // PCM bytes in the open file
-	tail       []byte // trailing audio replayed at the next chunk's start
-	total      int64  // bytes on disk for this meeting
-	synced     int64
-	done       bool
-	vad        *govad.VAD
-	vadFrame   []float32
-	silenceMS  int
-	targetMS   func() int
-	overlapMS  int
-	freshBytes int64
+	file           *os.File
+	name           string
+	index          int
+	startMS        int64
+	written        int64  // PCM bytes in the open file
+	tail           []byte // trailing audio replayed at the next chunk's start
+	total          int64  // bytes on disk for this meeting
+	synced         int64
+	done           bool
+	detectSpeech   func([]float32) float32
+	resetSpeech    func()
+	lastPauseBytes int64
+	vadFrame       []float32
+	silenceMS      int
+	overlapMS      int
+	freshBytes     int64
 }
 
 // NewRecorder starts a chunk writer in dir for one meeting. onChunk fires
@@ -118,14 +119,26 @@ func (r *Recorder) open(startMS int64) error {
 	if err := r.writeHeader(); err != nil {
 		return err
 	}
-	if r.vad != nil {
+	if r.detectSpeech != nil {
 		return r.checkpointStart()
 	}
 	return nil
 }
 
 func (r *Recorder) checkpointStart() error {
-	return os.WriteFile(r.name+".start", []byte(strconv.FormatInt(r.startMS, 10)), 0600)
+	return checkpointBatchStart(r.name, r.startMS)
+}
+
+func checkpointBatchStart(path string, startMS int64) error {
+	f, err := os.OpenFile(path+".start", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err = f.WriteString(strconv.FormatInt(startMS, 10)); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 func (r *Recorder) fail(err error) {
@@ -135,18 +148,15 @@ func (r *Recorder) fail(err error) {
 	r.done = true
 }
 
-// Write appends one PCM buffer. The audio path calls it per pipeline
-// chunk; files stay small and writes are sequential.
-// EnableMicroBatch uses Silero VAD with the original 16 kHz PCM; target can
-// change while recording in response to queued uploads.
-func (r *Recorder) EnableMicroBatch(target func() int) error {
+// EnableBatch uses Silero VAD to close each minute of audio at a natural pause.
+func (r *Recorder) EnableBatch() error {
 	detector, err := govad.New()
 	if err != nil {
 		return err
 	}
-	r.vad = detector
-	r.targetMS = target
-	r.overlapMS = 1000
+	r.detectSpeech = detector.Process
+	r.resetSpeech = detector.Reset
+	r.overlapMS = chunkOverlapMS
 	return r.checkpointStart()
 }
 
@@ -154,7 +164,7 @@ func (r *Recorder) Write(pcm []byte) {
 	if r.done || len(pcm) == 0 {
 		return
 	}
-	if r.vad != nil {
+	if r.detectSpeech != nil {
 		r.writeMicroBatch(pcm)
 		return
 	}
@@ -181,21 +191,25 @@ func (r *Recorder) writeMicroBatch(pcm []byte) {
 		if len(r.vadFrame) != govad.SamplesPerFrame {
 			continue
 		}
-		if r.vad.Process(r.vadFrame) < 0.5 {
-			r.silenceMS += 32
-		} else {
-			r.silenceMS = 0
+		elapsed := r.freshBytes / pcmBytesPerMS
+		// Only run VAD around the desired cut. Ten seconds of lookback
+		// lets us use a natural pause just before the minute boundary.
+		if elapsed >= 50000 {
+			if r.detectSpeech(r.vadFrame) < 0.5 {
+				r.silenceMS += 32
+			} else {
+				r.silenceMS = 0
+			}
+			if r.silenceMS >= 640 {
+				r.lastPauseBytes = r.written
+			}
 		}
 		r.vadFrame = r.vadFrame[:0]
-		elapsed := r.freshBytes / pcmBytesPerMS
-		target := int64(max(10000, min(60000, r.targetMS())))
-		if elapsed >= target && (r.silenceMS >= 640 || elapsed >= max(30000, target)) {
-			// Preserve extra context only when we have to split continuous speech.
-			if r.silenceMS >= 640 {
-				r.overlapMS = 0
-			} else {
-				r.overlapMS = 1000
-			}
+		if elapsed >= 60000 && r.lastPauseBytes > 0 {
+			r.overlapMS = 0
+			r.rotateAt(r.lastPauseBytes)
+		} else if elapsed >= 70000 {
+			r.overlapMS = chunkOverlapMS
 			r.rotate()
 		}
 	}
@@ -221,11 +235,82 @@ func (r *Recorder) append(pcm []byte) {
 	}
 }
 
+// rotateAt preserves the recorded audio after a usable pause. The trailing
+// samples are immediately written into the next file on the same timeline.
+func (r *Recorder) rotateAt(cut int64) {
+	if cut >= r.written {
+		r.rotate()
+		return
+	}
+	suffix := make([]byte, r.written-cut)
+	if _, err := r.file.ReadAt(suffix, chunkWavHeader+cut); err != nil {
+		r.fail(err)
+		return
+	}
+	// Persist the next chunk and its start offset before shortening the
+	// original WAV. An interruption can leave overlapping audio, but never
+	// destroy the only copy of the already-recorded suffix.
+	nextStart := r.startMS + cut/pcmBytesPerMS
+	nextPath := filepath.Join(r.dir, fmt.Sprintf("%s-%03d.wav", r.meetingID, r.index+1))
+	nextFile, err := os.OpenFile(nextPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		r.fail(err)
+		return
+	}
+	header := WavHeader(uint32(len(suffix)))
+	if _, err = nextFile.Write(header[:]); err == nil {
+		_, err = nextFile.Write(suffix)
+	}
+	if err == nil {
+		err = nextFile.Sync()
+	}
+	if err == nil {
+		err = checkpointBatchStart(nextPath, nextStart)
+	}
+	if err != nil {
+		_ = nextFile.Close()
+		r.fail(err)
+		return
+	}
+	if err = r.file.Truncate(chunkWavHeader + cut); err != nil {
+		_ = nextFile.Close()
+		r.fail(err)
+		return
+	}
+	r.freshBytes -= r.written - cut
+	r.written = cut
+	r.seal()
+	r.file = nil
+	if r.done {
+		_ = nextFile.Close()
+		return
+	}
+	r.index++
+	r.file, r.name, r.startMS = nextFile, nextPath, nextStart
+	r.written, r.freshBytes, r.synced = int64(len(suffix)), int64(len(suffix)), int64(len(suffix))
+	r.tail = nil
+	r.resetBatchDetection()
+
+}
+
+func (r *Recorder) resetBatchDetection() {
+	r.lastPauseBytes = 0
+	r.silenceMS = 0
+	r.vadFrame = r.vadFrame[:0]
+	if r.resetSpeech != nil {
+		r.resetSpeech()
+	}
+}
+
 func (r *Recorder) rotate() {
+	r.resetBatchDetection()
 	overlap := int64(r.overlapMS * pcmBytesPerMS)
 	if overlap > 0 && r.written > overlap {
 		r.tail = make([]byte, overlap)
-		_, _ = r.file.ReadAt(r.tail, chunkWavHeader+r.written-overlap)
+		if _, err := r.file.ReadAt(r.tail, chunkWavHeader+r.written-overlap); err != nil {
+			r.fail(err)
+			return
+		}
 	} else {
 		r.tail = nil
 	}

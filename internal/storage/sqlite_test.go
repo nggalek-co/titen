@@ -252,3 +252,46 @@ func TestExistingNativeSQLiteDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBatchRecoveryKeepsAcknowledgedAudioAndReplacesRecoveredText(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := s.CreateMeeting(ctx, "mixed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err = s.AddAudioChunk(ctx, AudioChunk{ID: NewID(), MeetingID: m.ID, Index: i, StartMS: int64(i * 60000), DurationMS: 60000, State: "archived"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = s.BeginBatchRecovery(ctx, m.ID, "endpoint", "device", 65000); err != nil {
+		t.Fatal(err)
+	}
+	chunks, err := s.AudioChunks(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chunks[0].State != "archived" || chunks[1].State != "local_ready" || chunks[2].State != "local_ready" {
+		t.Fatalf("unexpected recovery ranges %+v", chunks)
+	}
+	first := transcript.Segment{MeetingID: m.ID, Text: "acknowledged", StartMS: 1000, EndMS: 2000}
+	old := transcript.Segment{MeetingID: m.ID, Text: "old", StartMS: 61000, EndMS: 62000}
+	if err = s.AddSegments(ctx, []transcript.Segment{first, old}); err != nil {
+		t.Fatal(err)
+	}
+	replacement := transcript.Segment{MeetingID: m.ID, Text: "replacement", StartMS: 61000, EndMS: 62000, Source: "batch"}
+	for i := 0; i < 2; i++ {
+		if err = s.MergeBatchSegments(ctx, m.ID, []transcript.Segment{replacement}, []transcript.TimeRange{{StartMS: 60000, EndMS: 120000}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	segments, err := s.Segments(ctx, m.ID)
+	if err != nil || len(segments) != 2 || segments[0].Text != "acknowledged" || segments[1].Text != "replacement" {
+		t.Fatalf("unexpected mixed transcript %+v %v", segments, err)
+	}
+}

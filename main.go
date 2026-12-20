@@ -233,7 +233,7 @@ func (d *desktop) signOut() {
 	})
 }
 func (d *desktop) canRecord() bool {
-	return !d.busy && !d.microphoneTesting && d.audioPhase == audioReady && d.endpoint.health == endpointReady
+	return !d.busy && !d.microphoneTesting && d.audioPhase == audioReady && (d.endpoint.health == endpointReady || (d.endpoint.health == endpointDown && d.deviceToken != "" && (d.endpoint.detailKey == "serverUnreachable" || d.endpoint.detailKey == "serverError")))
 }
 func (d *desktop) needsSignIn() bool {
 	return d.deviceToken == "" || d.endpoint.detailKey == "signInRequired"
@@ -826,9 +826,7 @@ func (d *desktop) recordView(c *ui.Context) {
 				}
 			})
 		})
-		if !d.settings.RealtimeTranscription {
-			components.Text(c, d.tr(c, "batchTranscriptionHint")).FontSize(11).TextColor(t.TextMuted)
-		}
+		components.Text(c, d.tr(c, "batchTranscriptionHint")).FontSize(11).TextColor(t.TextMuted)
 		ui.Divider(c)
 		microphone := d.settings.CaptureMode != "System audio only"
 		system := d.settings.CaptureMode != "Microphone only"
@@ -1189,7 +1187,7 @@ func (d *desktop) settingsView(c *ui.Context) {
 					}).Trigger.FillWidth().Label(d.tr(c, "audioSources"))
 				})
 				ui.Column(c).Gap(4).Children(func() {
-					components.Checkbox(c.Key("realtime-transcription"), &d.settings.RealtimeTranscription, "").Label(d.tr(c, "realtimeTranscription")).Disabled(d.busy || d.snapshot.State != app.Idle)
+					components.Checkbox(c.Key("batch-only"), &d.settings.BatchOnly, "").Label(d.tr(c, "batchOnly")).Disabled(d.busy || d.snapshot.State != app.Idle)
 					components.Text(c, d.tr(c, "batchTranscriptionHint")).FontSize(11).TextColor(t.TextMuted)
 					components.Checkbox(c.Key("retain-audio"), &d.settings.RetainFullAudio, "").Label(d.tr(c, "retainFullAudio")).Disabled(d.busy || d.snapshot.State != app.Idle && d.snapshot.State != app.Paused)
 					components.Text(c, d.tr(c, "retainFullAudioHint")).FontSize(11).TextColor(t.TextMuted)

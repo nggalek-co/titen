@@ -30,11 +30,35 @@ var errTranscriptSyncDeferred = errors.New("Titen transcript upload will retry")
 var errProviderInterrupted = errors.New("Soniox connection interrupted")
 var errProviderCapacity = errors.New("Soniox capacity limit reached")
 
+// ErrBatchFallback signals that local capture may continue without a streaming grant.
+var ErrBatchFallback = errors.New("live transcription unavailable; switch to batch")
+
+type BatchFallbackError struct{ AcknowledgedMS int64 }
+
+func (e *BatchFallbackError) Error() string { return ErrBatchFallback.Error() }
+func (e *BatchFallbackError) Unwrap() error { return ErrBatchFallback }
+func BatchFallbackStartMS(err error) int64 {
+	var fallback *BatchFallbackError
+	if errors.As(err, &fallback) {
+		return fallback.AcknowledgedMS
+	}
+	return 0
+}
+
+func CanFallbackToBatch(err error) bool {
+	if errors.Is(err, ErrBatchFallback) || errors.Is(err, ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && (apiErr.Status == 429 || apiErr.Status >= 500)
+}
+
 type streamCursor struct {
 	sequence       int
 	pending        []cloudSegment
 	retryAudio     []byte
 	audioBytesSent int64
+	acknowledgedMS int64
 }
 
 const pcmBytesPerSecond = 16000 * 2
@@ -247,6 +271,9 @@ func (c *Client) StreamMeeting(ctx context.Context, session Session, audio <-cha
 			if streamCtx.Err() != nil {
 				return streamCtx.Err()
 			}
+			if c.FallbackToBatch && (errors.Is(err, errProviderCapacity) || errors.Is(err, errProviderInterrupted) || CanFallbackToBatch(err)) {
+				return &BatchFallbackError{AcknowledgedMS: cursor.acknowledgedMS}
+			}
 			if errors.Is(err, errProviderCapacity) {
 				// The provider's own quota rejected the stream. Retrying in a
 				// tight loop only deepens the rejection, so reconnects are
@@ -426,6 +453,9 @@ func (c *Client) streamGrant(ctx context.Context, session Session, audio <-chan 
 				return errTranscriptSyncDeferred
 			}
 			return errors.New("Titen transcript sync failed; transcript remains saved on this device")
+		}
+		for _, seg := range cursor.pending[:count] {
+			cursor.acknowledgedMS = max(cursor.acknowledgedMS, seg.EndMS)
 		}
 		cursor.pending = cursor.pending[count:]
 		return nil

@@ -16,6 +16,7 @@ import (
 )
 
 type Meeting struct {
+	BatchCloudStarted      bool       `json:"batchCloudStarted,omitempty"`
 	BatchDeviceFingerprint string     `json:"batchDeviceFingerprint,omitempty"`
 	BatchPending           bool       `json:"batchPending,omitempty"`
 	BatchAccountEndpoint   string     `json:"batchAccountEndpoint,omitempty"`
@@ -178,6 +179,30 @@ func (s *Store) RecoverInterruptedMeetings(ctx context.Context) error {
 	}
 	return nil
 }
+func (s *Store) BeginBatchRecovery(ctx context.Context, id, endpoint, fingerprint string, acknowledgedMS int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.meeting(id)
+	if err != nil {
+		return err
+	}
+	if err = s.exec("BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	defer s.exec("ROLLBACK")
+	m.BatchPending = true
+	m.BatchCloudStarted = false
+	m.BatchAccountEndpoint = endpoint
+	m.BatchDeviceFingerprint = fingerprint
+	if err = s.update(m); err != nil {
+		return err
+	}
+	if err = s.exec("UPDATE audio_chunks SET state=CASE WHEN start_ms+duration_ms>? THEN 'local_ready' ELSE 'archived' END WHERE meeting_id=? AND state IN ('archived','local_ready')", acknowledgedMS, id); err != nil {
+		return err
+	}
+	return s.exec("COMMIT")
+}
+
 func (s *Store) SetBatchPending(ctx context.Context, id, endpoint, fingerprint string, pending bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -188,6 +213,18 @@ func (s *Store) SetBatchPending(ctx context.Context, id, endpoint, fingerprint s
 	m.BatchPending = pending
 	m.BatchAccountEndpoint = endpoint
 	m.BatchDeviceFingerprint = fingerprint
+	return s.update(m)
+}
+
+func (s *Store) SetBatchCloudStarted(ctx context.Context, id, endpoint, remoteID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.meeting(id)
+	if err != nil {
+		return err
+	}
+	m.CloudEndpoint, m.CloudMeetingID = endpoint, remoteID
+	m.BatchCloudStarted = true
 	return s.update(m)
 }
 
@@ -258,6 +295,13 @@ func (s *Store) AddSegments(ctx context.Context, segs []transcript.Segment) erro
 		return err
 	}
 	defer s.exec("ROLLBACK")
+	if err := s.addSegmentsLocked(segs); err != nil {
+		return err
+	}
+	return s.exec("COMMIT")
+}
+
+func (s *Store) addSegmentsLocked(segs []transcript.Segment) error {
 	for _, v := range segs {
 		if v.MeetingID == "" {
 			return fmt.Errorf("missing meeting ID")
@@ -283,6 +327,50 @@ func (s *Store) AddSegments(ctx context.Context, segs []transcript.Segment) erro
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// MergeBatchSegments replaces only transcript intervals whose audio was
+// successfully processed by the batch provider. Earlier realtime text remains
+// available if a later job is still queued or fails.
+func (s *Store) MergeBatchSegments(ctx context.Context, meetingID string, segs []transcript.Segment, ranges []transcript.TimeRange) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.exec("BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	defer s.exec("ROLLBACK")
+	incoming := make(map[string]bool, len(segs))
+	for _, seg := range segs {
+		incoming[seg.Key()] = true
+	}
+	rows, err := s.rows("SELECT data FROM segments WHERE meeting_id=?", meetingID)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		var seg transcript.Segment
+		if err = json.Unmarshal([]byte(row[0]), &seg); err != nil {
+			return err
+		}
+		if incoming[seg.Key()] {
+			continue
+		}
+		for _, interval := range ranges {
+			if seg.StartMS >= interval.StartMS && seg.EndMS <= interval.EndMS {
+				if err = s.exec("DELETE FROM outbox WHERE id=? AND meeting_id=?", seg.ID, meetingID); err != nil {
+					return err
+				}
+				if err = s.exec("DELETE FROM segments WHERE id=? AND meeting_id=?", seg.ID, meetingID); err != nil {
+					return err
+				}
+				break
+			}
+		}
+	}
+	if err = s.addSegmentsLocked(segs); err != nil {
+		return err
 	}
 	return s.exec("COMMIT")
 }

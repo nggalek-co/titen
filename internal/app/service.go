@@ -57,9 +57,8 @@ type Service struct {
 	settings        Settings
 	recorder        *transcription.Recorder
 	client          *saas.Client
-	needsRecovery   bool
-	batch           bool
-	batchTarget     atomic.Int64
+	batch           atomic.Bool
+	recorderMu      sync.Mutex
 	batchWorkers    map[string]bool
 	uploadMu        sync.Mutex
 	capture         *audio.Capture
@@ -137,8 +136,7 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 	s.state.MinutesKnown = false
 	s.elapsed = 0
 	s.settings = cfg
-	s.batch = !cfg.RealtimeTranscription && s.RecordingsDir != ""
-	s.batchTarget.Store(10000)
+	s.batch.Store(false)
 	s.seen = make(map[string]bool)
 	s.sessionID = ""
 	s.captureRestarts = 0
@@ -170,7 +168,7 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 			filepath.Join(s.RecordingsDir, meeting.ID), meeting.ID, audioRecordingLimitBytes,
 			func(meta transcription.ChunkMeta) {
 				state := "archived"
-				if s.batch || cfg.RetainFullAudio {
+				if s.batch.Load() || cfg.RetainFullAudio {
 					state = "local_ready"
 				}
 				if err := s.Store.AddAudioChunk(context.Background(), storage.AudioChunk{
@@ -179,7 +177,7 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 					Path: meta.Path, SizeBytes: meta.SizeBytes, State: state,
 				}); err != nil {
 					s.failIncomplete(err)
-				} else if s.batch {
+				} else {
 					_ = os.Remove(meta.Path + ".start")
 				}
 			},
@@ -190,29 +188,25 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 			return finishFailedStart(err)
 		}
 		s.recorder = recorder
-		if s.batch {
-			if err := recorder.EnableMicroBatch(func() int { return int(s.batchTarget.Load()) }); err != nil {
-				return finishFailedStart(err)
-			}
-			if err := s.Store.SetBatchPending(ctx, meeting.ID, cfg.ServerEndpoint, batchDeviceFingerprint(client), true); err != nil {
-				return finishFailedStart(err)
-			}
+		// Keep minute-sized local chunks ready for a seamless switch to async.
+		if err := recorder.EnableBatch(); err != nil {
+			return finishFailedStart(err)
 		}
-		s.needsRecovery = false
+
 	}
 	if err := s.beginCapture(streamCtx); err != nil {
 		return finishFailedStart(err)
 	}
 
-	if s.batch {
+	if cfg.BatchOnly && s.recorder != nil {
+		if err := s.activateBatch(ctx, client, meeting.ID, 0); err != nil {
+			return finishFailedStart(err)
+		}
 		s.networkDone = make(chan struct{})
 		close(s.networkDone)
-		s.mu.Lock()
-		s.state.TranscriptionStatus = transcription.ConnectionBatch
-		s.mu.Unlock()
-		s.startBatchWorker(ctx, client, meeting.ID)
 		return nil
 	}
+
 	authorize := s.authorize
 	if authorize == nil && s.run == nil {
 		authorize = func(ctx context.Context, client *saas.Client, title string) (saas.Session, error) {
@@ -222,15 +216,15 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 	if authorize != nil {
 		session, err = authorize(ctx, client, title)
 		if err != nil {
-			var apiErr *saas.APIError
-			capacity := errors.As(err, &apiErr) && (apiErr.Status == 429 || apiErr.Status == 503)
-			// When capacity is full and the user opted in, keep recording
-			// for a delayed transcript instead of losing the meeting.
-			if !(capacity && cfg.RetainFullAudio && s.recorder != nil) {
+			if s.recorder == nil || !saas.CanFallbackToBatch(err) {
 				return finishFailedStart(err)
 			}
-			s.needsRecovery = true
-			s.fail(err)
+			if err := s.activateBatch(ctx, client, meeting.ID, 0); err != nil {
+				return finishFailedStart(err)
+			}
+			s.networkDone = make(chan struct{})
+			close(s.networkDone)
+			return nil
 		}
 	}
 	cleanupSession := func() {
@@ -252,6 +246,8 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 
 	s.networkDone = make(chan struct{})
 	done := s.networkDone
+	beatCtx, cancelBeat := context.WithCancel(streamCtx)
+	client.FallbackToBatch = s.recorder != nil
 	if beat := s.beat; beat != nil || session.SessionID != "" {
 		if beat == nil {
 			beat = client.Beat
@@ -260,10 +256,11 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 		if interval <= 0 {
 			interval = 30 * time.Second
 		}
-		go s.heartbeat(streamCtx, cancel, meeting.ID, beat, interval)
+		go s.heartbeat(beatCtx, cancel, meeting.ID, beat, interval)
 	}
 	go func() {
 		defer close(done)
+		defer cancelBeat()
 		// Save-for-later keeps recording without a session or stream; an
 		// injected runner (tests) still runs even with an empty session.
 		if session.SessionID == "" && s.run == nil {
@@ -322,6 +319,14 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 				}
 			}
 		})
+		if err != nil && streamCtx.Err() == nil && client.FallbackToBatch && saas.CanFallbackToBatch(err) {
+			cancelBeat()
+			if batchErr := s.activateBatch(ctx, client, meeting.ID, saas.BatchFallbackStartMS(err)); batchErr == nil {
+				return
+			} else {
+				err = errors.Join(err, batchErr)
+			}
+		}
 		if err != nil && streamCtx.Err() == nil {
 			s.failIncomplete(err)
 		}
@@ -373,6 +378,9 @@ func (s *Service) heartbeat(ctx context.Context, cancel context.CancelFunc, meet
 			s.state.MinutesKnown = true
 		}
 		s.mu.Unlock()
+		if ctx.Err() != nil || s.batch.Load() {
+			return
+		}
 		if res.OK {
 			continue
 		}
@@ -426,10 +434,12 @@ func (s *Service) beginCapture(ctx context.Context) error {
 			s.state.MicrophoneLevel = chunk.MicrophoneLevel
 			s.state.SystemLevel = chunk.SystemLevel
 			s.mu.Unlock()
+			s.recorderMu.Lock()
 			if s.recorder != nil {
 				s.recorder.Write(chunk.PCM)
 			}
-			if s.batch {
+			s.recorderMu.Unlock()
+			if s.batch.Load() {
 				return nil
 			}
 			select {
@@ -582,14 +592,16 @@ func (s *Service) stop(ctx context.Context) error {
 	close(s.chunks)
 	s.waitNetwork(ctx, s.networkDone)
 	s.cancel()
+	s.recorderMu.Lock()
 	if s.recorder != nil {
 		s.recorder.Close()
 		s.recorder = nil
 	}
+	s.recorderMu.Unlock()
 	s.mu.Lock()
-	incomplete := s.incomplete || s.needsRecovery
+	incomplete := s.incomplete
 	s.mu.Unlock()
-	if !s.batch {
+	if !s.batch.Load() {
 		s.retainOrUpload(context.Background(), snap.MeetingID, incomplete && s.settings.RetainFullAudio)
 	}
 	if incomplete {

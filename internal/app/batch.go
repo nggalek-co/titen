@@ -22,6 +22,30 @@ func batchDeviceFingerprint(client *saas.Client) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(client.Token)))
 }
 
+// activateBatch is called before stream shutdown completes, while the capture
+// writer may still be running. The recorder lock makes the state transition
+// atomic with sealing a chunk; all earlier audio stays available for recovery.
+func (s *Service) activateBatch(ctx context.Context, client *saas.Client, meetingID string, acknowledgedMS int64) error {
+	s.recorderMu.Lock()
+	defer s.recorderMu.Unlock()
+	if ctx.Err() != nil || s.Snapshot().MeetingID != meetingID || s.recorder == nil {
+		return context.Canceled
+	}
+	if err := s.Store.BeginBatchRecovery(ctx, meetingID, client.BaseURL, batchDeviceFingerprint(client), acknowledgedMS); err != nil {
+		return err
+	}
+	s.batch.Store(true)
+	s.mu.Lock()
+	s.state.TranscriptionStatus = transcription.ConnectionBatch
+	s.state.Partial = ""
+	if !s.incomplete {
+		s.state.Error = ""
+	}
+	s.mu.Unlock()
+	s.startBatchWorker(ctx, client, meetingID)
+	return nil
+}
+
 func (s *Service) startBatchWorker(ctx context.Context, client *saas.Client, meetingID string) {
 	s.mu.Lock()
 	if s.batchWorkers == nil {
@@ -133,22 +157,27 @@ func (s *Service) syncBatch(ctx context.Context, client *saas.Client, meetingID 
 		return true
 	}
 	cloudID := meeting.CloudMeetingID
-	if cloudID == "" {
-		cloudID, err = client.CreateBatchMeeting(ctx, meetingID, meeting.Title)
+	if !meeting.BatchCloudStarted {
+		if cloudID == "" {
+			cloudID, err = client.CreateBatchMeeting(ctx, meetingID, meeting.Title)
+		} else {
+			_, err = client.EnsureBatchMeeting(ctx, cloudID, meeting.Title)
+		}
 		if err != nil {
 			return false
 		}
-		if err = s.Store.SetCloudMeeting(ctx, meetingID, client.BaseURL, cloudID); err != nil {
+		if err = s.Store.SetBatchCloudStarted(ctx, meetingID, client.BaseURL, cloudID); err != nil {
 			return false
 		}
 	}
+
 	chunks, err := s.Store.AudioChunks(ctx, meetingID)
 	if err != nil {
 		return false
 	}
 	uploadPending := false
 	for _, chunk := range chunks {
-		if chunk.State == "stored" {
+		if chunk.State == "stored" || chunk.State == "archived" {
 			continue
 		}
 		if chunk.State != "local_ready" && chunk.State != "failed" {
@@ -165,30 +194,35 @@ func (s *Service) syncBatch(ctx context.Context, client *saas.Client, meetingID 
 	if err != nil {
 		s.mu.Lock()
 		if s.state.MeetingID == meetingID && s.state.State != Idle {
-			s.batchTarget.Store(min(60000, max(10000, s.batchTarget.Load()*2)))
 			s.state.TranscriptionStatus = transcription.ConnectionReconnecting
 		}
 		s.mu.Unlock()
 		return false
 	}
-	for i := range result.Segments {
-		result.Segments[i].MeetingID = meetingID
+	batchSegments := make([]transcript.Segment, 0, len(result.Segments))
+	for _, seg := range result.Segments {
+		if seg.Source == "realtime" {
+			continue
+		}
+		seg.MeetingID = meetingID
+		batchSegments = append(batchSegments, seg)
 	}
-	if err = s.Store.AddSegments(ctx, result.Segments); err != nil {
+	if err = s.Store.MergeBatchSegments(ctx, meetingID, batchSegments, result.CompletedRanges); err != nil {
 		return false
 	}
+	segments, err := s.Store.Segments(ctx, meetingID)
+	if err != nil {
+		return false
+	}
+
 	s.mu.Lock()
 	if s.state.MeetingID == meetingID && s.state.State != Idle {
 		s.state.TranscriptionStatus = transcription.ConnectionBatch
 		if result.Failed > 0 {
 			s.state.Error = "Some audio chunks could not be transcribed; the local recording is preserved"
 		}
-		s.state.Segments = append([]transcript.Segment(nil), result.Segments[max(0, len(result.Segments)-500):]...)
-		target := max(10000, min(60000, result.ChunkMS))
-		if uploadPending {
-			target = min(60000, max(target, int(s.batchTarget.Load())*2))
-		}
-		s.batchTarget.Store(int64(target))
+		s.state.Segments = append([]transcript.Segment(nil), segments[max(0, len(segments)-500):]...)
+
 	}
 	s.mu.Unlock()
 	// Re-read after uploads: Stop may have sealed another chunk while we were polling.
@@ -201,7 +235,7 @@ func (s *Service) syncBatch(ctx context.Context, client *saas.Client, meetingID 
 		return false
 	}
 	for _, chunk := range chunks {
-		if chunk.State != "stored" {
+		if chunk.State != "stored" && chunk.State != "archived" {
 			return false
 		}
 	}

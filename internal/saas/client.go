@@ -29,6 +29,7 @@ type Client struct {
 	BaseURL           string
 	Token             string
 	HTTP              *http.Client
+	FallbackToBatch   bool
 	dialProvider      func(context.Context, string, http.Header) (*websocket.Conn, *http.Response, error)
 	keepAliveInterval time.Duration
 	syncInterval      time.Duration
@@ -391,6 +392,10 @@ func (c *Client) CreateBatchMeeting(ctx context.Context, localID, title string) 
 		return "", errors.New("invalid local meeting ID")
 	}
 	id := localID[:8] + "-" + localID[8:12] + "-4" + localID[13:16] + "-a" + localID[17:20] + "-" + localID[20:]
+	return c.EnsureBatchMeeting(ctx, id, title)
+}
+
+func (c *Client) EnsureBatchMeeting(ctx context.Context, id, title string) (string, error) {
 	var result struct {
 		MeetingID string `json:"meetingId"`
 	}
@@ -411,11 +416,12 @@ func (c *Client) EndBatchMeeting(ctx context.Context, meetingID string) error {
 }
 
 type BatchTranscript struct {
-	Recording bool                 `json:"recording"`
-	Segments  []transcript.Segment `json:"segments"`
-	Pending   int                  `json:"pending"`
-	Failed    int                  `json:"failed"`
-	ChunkMS   int                  `json:"chunkMs"`
+	CompletedRanges []transcript.TimeRange `json:"completedRanges"`
+	Recording       bool                   `json:"recording"`
+	Segments        []transcript.Segment   `json:"segments"`
+	Pending         int                    `json:"pending"`
+	Failed          int                    `json:"failed"`
+	ChunkMS         int                    `json:"chunkMs"`
 }
 
 func (c *Client) BatchTranscript(ctx context.Context, meetingID string) (BatchTranscript, error) {

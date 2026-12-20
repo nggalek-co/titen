@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,7 +41,7 @@ func serviceFixture(t *testing.T, config testhelper.CaptureConfig) (*Service, Se
 			}
 		}
 	}
-	return s, Settings{HelperPath: helper, RealtimeTranscription: true}
+	return s, Settings{HelperPath: helper}
 }
 
 func awaitIdle(t *testing.T, s *Service) {
@@ -380,5 +382,74 @@ func TestLiveAudioRemainsLocalWithoutUploadConsent(t *testing.T) {
 	}
 	if _, err := os.Stat(chunks[0].Path); err != nil {
 		t.Fatal("upload deleted backup", err)
+	}
+}
+
+func TestStartFallsBackToBatchOnFullCapacity(t *testing.T) {
+	s, cfg := serviceFixture(t, testhelper.CaptureConfig{Frames: serviceAudioFrames()})
+	s.RecordingsDir = t.TempDir()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
+	defer server.Close()
+	cfg.ServerEndpoint = server.URL
+	s.authorize = func(context.Context, *saas.Client, string) (saas.Session, error) {
+		return saas.Session{}, &saas.APIError{Status: 429}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := s.Start(ctx, cfg, "key", "capacity"); err != nil {
+		t.Fatal(err)
+	}
+	id := s.Snapshot().MeetingID
+	if !s.batch.Load() || s.Snapshot().TranscriptionStatus != transcription.ConnectionBatch {
+		t.Fatalf("did not switch to batch: %+v", s.Snapshot())
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		files, _ := filepath.Glob(filepath.Join(s.RecordingsDir, id, "*.wav"))
+		if len(files) > 0 {
+			if info, err := os.Stat(files[0]); err == nil && info.Size() > 44 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := s.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.Store.Meeting(ctx, id)
+	if err != nil || !m.BatchPending {
+		t.Fatalf("batch recovery not durable: %+v %v", m, err)
+	}
+	chunks, err := s.Store.AudioChunks(ctx, id)
+	if err != nil || len(chunks) != 1 || chunks[0].State != "local_ready" {
+		t.Fatalf("audio not queued: %+v %v", chunks, err)
+	}
+}
+
+func TestRealtimeProviderCapacitySwitchKeepsMeetingRecording(t *testing.T) {
+	s, cfg := serviceFixture(t, testhelper.CaptureConfig{Frames: serviceAudioFrames()})
+	s.RecordingsDir = t.TempDir()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
+	defer server.Close()
+	cfg.ServerEndpoint = server.URL
+	s.run = func(ctx context.Context, chunks <-chan []byte, notify func(transcription.Update)) error {
+		<-chunks
+		return saas.ErrBatchFallback
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := s.Start(ctx, cfg, "key", "capacity"); err != nil {
+		t.Fatal(err)
+	}
+	id := s.Snapshot().MeetingID
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !s.batch.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !s.batch.Load() || s.Snapshot().State != Recording || s.Snapshot().MeetingID != id {
+		t.Fatalf("fallback ended or changed meeting: %+v", s.Snapshot())
+	}
+	if err := s.Stop(ctx); err != nil {
+		t.Fatal(err)
 	}
 }
