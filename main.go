@@ -1302,7 +1302,7 @@ func (d *desktop) historyView(c *ui.Context) {
 				})
 				components.Button(c, d.tr(c, "copyTranscript"), components.ButtonSecondary).Disabled(d.selected == "").OnClick(func() {
 					var b strings.Builder
-					for _, s := range d.detail {
+					for _, s := range transcriptRows(d.detail) {
 						b.WriteString(d.segmentLabel(c, s) + "\n")
 					}
 					c.Services().WriteClipboard(b.String())
