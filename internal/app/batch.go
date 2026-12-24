@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -59,16 +60,22 @@ func (s *Service) startBatchWorker(ctx context.Context, client *saas.Client, mee
 	s.mu.Unlock()
 	go func() {
 		defer func() { s.mu.Lock(); delete(s.batchWorkers, meetingID); s.mu.Unlock() }()
-		ticker := time.NewTicker(3 * time.Second)
-		defer ticker.Stop()
+		delay := 3 * time.Second
 		for ctx.Err() == nil {
-			if s.syncBatch(ctx, client, meetingID) {
+			switch s.syncBatch(ctx, client, meetingID) {
+			case batchComplete:
 				return
+			case batchRetry:
+				delay = min(delay*2, time.Minute)
+			case batchWaiting:
+				delay = 3 * time.Second
 			}
+			timer := time.NewTimer(delay + time.Duration(rand.Int64N(int64(delay/4))))
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-ticker.C:
+			case <-timer.C:
 			}
 		}
 	}()
@@ -145,16 +152,24 @@ func (s *Service) recoverBatchFiles(ctx context.Context, meetingID string) error
 	return nil
 }
 
-func (s *Service) syncBatch(ctx context.Context, client *saas.Client, meetingID string) bool {
+type batchSyncResult int
+
+const (
+	batchComplete batchSyncResult = iota
+	batchWaiting
+	batchRetry
+)
+
+func (s *Service) syncBatch(ctx context.Context, client *saas.Client, meetingID string) batchSyncResult {
 	meeting, err := s.Store.Meeting(ctx, meetingID)
 	if err != nil {
-		return false
+		return batchRetry
 	}
 	if meeting.BatchDeviceFingerprint != batchDeviceFingerprint(client) {
-		return true
+		return batchComplete
 	}
 	if !meeting.BatchPending {
-		return true
+		return batchComplete
 	}
 	cloudID := meeting.CloudMeetingID
 	if !meeting.BatchCloudStarted {
@@ -164,16 +179,23 @@ func (s *Service) syncBatch(ctx context.Context, client *saas.Client, meetingID 
 			_, err = client.EnsureBatchMeeting(ctx, cloudID, meeting.Title)
 		}
 		if err != nil {
-			return false
+			return batchRetry
 		}
 		if err = s.Store.SetBatchCloudStarted(ctx, meetingID, client.BaseURL, cloudID); err != nil {
-			return false
+			return batchRetry
 		}
 	}
 
+	// Capture may have stopped even while recovery uploads are failing.
+	// Publish that lifecycle change independently of the remaining audio.
+	if meeting.EndedAt != nil || meeting.InterruptedAt != nil {
+		if err := client.EndBatchMeeting(ctx, cloudID, true); err != nil {
+			slog.Warn("batch meeting stop sync pending", "meeting_id", meetingID, "error", err)
+		}
+	}
 	chunks, err := s.Store.AudioChunks(ctx, meetingID)
 	if err != nil {
-		return false
+		return batchRetry
 	}
 	uploadPending := false
 	for _, chunk := range chunks {
@@ -197,7 +219,7 @@ func (s *Service) syncBatch(ctx context.Context, client *saas.Client, meetingID 
 			s.state.TranscriptionStatus = transcription.ConnectionReconnecting
 		}
 		s.mu.Unlock()
-		return false
+		return batchRetry
 	}
 	batchSegments := make([]transcript.Segment, 0, len(result.Segments))
 	for _, seg := range result.Segments {
@@ -208,11 +230,11 @@ func (s *Service) syncBatch(ctx context.Context, client *saas.Client, meetingID 
 		batchSegments = append(batchSegments, seg)
 	}
 	if err = s.Store.MergeBatchSegments(ctx, meetingID, batchSegments, result.CompletedRanges); err != nil {
-		return false
+		return batchRetry
 	}
 	segments, err := s.Store.Segments(ctx, meetingID)
 	if err != nil {
-		return false
+		return batchRetry
 	}
 
 	s.mu.Lock()
@@ -221,31 +243,32 @@ func (s *Service) syncBatch(ctx context.Context, client *saas.Client, meetingID 
 		if result.Failed > 0 {
 			s.state.Error = "Some audio chunks could not be transcribed; the local recording is preserved"
 		}
-		s.state.Segments = append([]transcript.Segment(nil), segments[max(0, len(segments)-500):]...)
+		s.state.Segments = segments
 
 	}
 	s.mu.Unlock()
 	// Re-read after uploads: Stop may have sealed another chunk while we were polling.
 	meeting, err = s.Store.Meeting(ctx, meetingID)
-	if err != nil || (meeting.EndedAt == nil && meeting.InterruptedAt == nil) || uploadPending {
-		return false
+	if err != nil || uploadPending {
+		return batchRetry
+	}
+	if meeting.EndedAt == nil && meeting.InterruptedAt == nil {
+		return batchWaiting
 	}
 	chunks, err = s.Store.AudioChunks(ctx, meetingID)
 	if err != nil {
-		return false
+		return batchRetry
 	}
 	for _, chunk := range chunks {
 		if chunk.State != "stored" && chunk.State != "archived" {
-			return false
-		}
-	}
-	if result.Recording {
-		if err := client.EndBatchMeeting(ctx, cloudID); err != nil {
-			return false
+			return batchRetry
 		}
 	}
 	if result.Pending > 0 {
-		return false
+		return batchWaiting
+	}
+	if err := client.EndBatchMeeting(ctx, cloudID, false); err != nil {
+		return batchRetry
 	}
 	covered := meeting.ConfirmedAudioMS
 	for _, interval := range result.CompletedRanges {
@@ -255,11 +278,14 @@ func (s *Service) syncBatch(ctx context.Context, client *saas.Client, meetingID 
 	}
 	// All requested chunks must be covered, not just reported as uploaded.
 	if err := s.Store.ConfirmAudioThrough(ctx, meetingID, min(covered, meeting.RecordedAudioMS)); err != nil {
-		return false
+		return batchRetry
 	}
 	missing := result.Failed > 0 || (meeting.RecoveryEnabled && covered < meeting.RecordedAudioMS)
 	if missing {
 		_ = s.Store.MarkMeetingInterrupted(ctx, meetingID)
 	}
-	return s.Store.FinishBatchRecovery(ctx, meetingID, missing) == nil
+	if err := s.Store.FinishBatchRecovery(ctx, meetingID, missing); err != nil {
+		return batchRetry
+	}
+	return batchComplete
 }

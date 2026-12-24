@@ -197,6 +197,32 @@ func TestPauseResumeAndStopDrainsDeduplicatedFinals(t *testing.T) {
 	}
 }
 
+func TestLiveTranscriptRetainsMoreThanFiveHundredSegments(t *testing.T) {
+	s, cfg := serviceFixture(t, testhelper.CaptureConfig{})
+	ctx := context.Background()
+	s.run = func(ctx context.Context, chunks <-chan []byte, notify func(transcription.Update)) error {
+		for range chunks {
+		}
+		segments := make([]transcript.Segment, 501)
+		for i := range segments {
+			segments[i] = transcript.Segment{Text: "words", Speaker: "1", StartMS: int64(i * 10), EndMS: int64(i*10 + 9)}
+		}
+		notify(transcription.Update{Finals: segments})
+		notify(transcription.Update{Finals: segments})
+		return nil
+	}
+	if err := s.Start(ctx, cfg, "key", "long meeting"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := s.Snapshot()
+	if len(snapshot.Segments) != 501 || snapshot.Segments[0].StartMS != 0 {
+		t.Fatalf("live transcript was truncated: %d segments", len(snapshot.Segments))
+	}
+}
+
 func TestStopBoundsUncooperativeNetworkAndRejectsLateUpdate(t *testing.T) {
 	s, cfg := serviceFixture(t, testhelper.CaptureConfig{})
 	release := make(chan struct{})

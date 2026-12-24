@@ -409,9 +409,9 @@ func (c *Client) EnsureBatchMeeting(ctx context.Context, id, title string) (stri
 	return id, nil
 }
 
-func (c *Client) EndBatchMeeting(ctx context.Context, meetingID string) error {
+func (c *Client) EndBatchMeeting(ctx context.Context, meetingID string, recoveryPending bool) error {
 	var result json.RawMessage
-	_, err := c.request(ctx, http.MethodPatch, "/api/meetings", map[string]string{"meetingId": meetingID}, &result, true)
+	_, err := c.request(ctx, http.MethodPatch, "/api/meetings", map[string]any{"meetingId": meetingID, "recoveryPending": recoveryPending}, &result, true)
 	return err
 }
 

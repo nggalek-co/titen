@@ -329,11 +329,6 @@ func (s *Service) Start(ctx context.Context, cfg Settings, key, title string) er
 				if !s.seen[segment.Key()] {
 					s.seen[segment.Key()] = true
 					s.state.Segments = append(s.state.Segments, segment)
-					if len(s.state.Segments) > 500 {
-						old := s.state.Segments[0]
-						delete(s.seen, old.Key())
-						s.state.Segments = append([]transcript.Segment(nil), s.state.Segments[1:]...)
-					}
 				}
 			}
 		})
