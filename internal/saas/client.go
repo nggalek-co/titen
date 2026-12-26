@@ -183,7 +183,7 @@ func (c *Client) request(ctx context.Context, method, path string, body, result 
 	return resp.StatusCode, nil
 }
 
-func statusError(resp *http.Response) error {
+func statusError(resp *http.Response) *APIError {
 	status := resp.StatusCode
 	message := fmt.Sprintf("Titen server request failed (HTTP %d)", status)
 	var retryAfter time.Duration
@@ -478,7 +478,9 @@ func (c *Client) UploadAudio(ctx context.Context, uploadURL string, data []byte)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("audio upload rejected (HTTP %d)", resp.StatusCode)
+		err := statusError(resp)
+		err.Message = fmt.Sprintf("audio upload rejected (HTTP %d)", resp.StatusCode)
+		return err
 	}
 	return nil
 }

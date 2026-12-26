@@ -483,3 +483,28 @@ func TestRealtimeProviderCapacitySwitchKeepsMeetingRecording(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRetryAudioUpload(t *testing.T) {
+	attempts := 0
+	err := retryAudioUpload(context.Background(), time.Millisecond, func() error {
+		attempts++
+		if attempts == 1 {
+			return &saas.APIError{Status: 503}
+		}
+		if attempts == 2 {
+			return saas.ErrUnavailable
+		}
+		return nil
+	})
+	if err != nil || attempts != 3 {
+		t.Fatalf("upload attempts=%d error=%v", attempts, err)
+	}
+	attempts = 0
+	err = retryAudioUpload(context.Background(), time.Millisecond, func() error {
+		attempts++
+		return &saas.APIError{Status: 401}
+	})
+	if err == nil || attempts != 1 {
+		t.Fatalf("permanent failure attempts=%d error=%v", attempts, err)
+	}
+}

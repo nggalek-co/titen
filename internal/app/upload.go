@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"time"
 
 	"titen/internal/saas"
 	"titen/internal/storage"
@@ -28,8 +30,8 @@ func (s *Service) retainOrUpload(ctx context.Context, meetingID string, needsRec
 }
 
 // uploadMeetingAudio registers each finished chunk, PUTs it to the
-// presigned object URL, preserving the local copy. Failed uploads keep the file and retry on the next
-// app start via ResumeAudioUploads.
+// presigned object URL, preserving the local backup. Transient failures retry
+// in place; exhausted uploads retry on the next app start via ResumeAudioUploads.
 func (s *Service) uploadMeetingAudio(ctx context.Context, client *saas.Client, meetingID string) {
 	s.uploadMu.Lock()
 	defer s.uploadMu.Unlock()
@@ -62,9 +64,40 @@ func (s *Service) uploadMeetingAudio(ctx context.Context, client *saas.Client, m
 		if chunk.State != "local_ready" && chunk.State != "failed" {
 			continue
 		}
-		if err := s.uploadChunk(ctx, client, cloudID, chunk); err != nil {
+		if err := retryAudioUpload(ctx, time.Second, func() error {
+			return s.uploadChunk(ctx, client, cloudID, chunk)
+		}); err != nil {
 			slog.Warn("audio chunk upload failed", "meeting_id", meetingID, "chunk", chunk.Index, "error", err)
 			_ = s.Store.SetAudioChunkState(ctx, chunk.ID, "failed")
+		}
+	}
+}
+
+func retryAudioUpload(ctx context.Context, delay time.Duration, upload func() error) error {
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := upload()
+		if err == nil || attempt >= 3 {
+			return err
+		}
+		var apiErr *saas.APIError
+		transient := errors.Is(err, saas.ErrUnavailable) || errors.Is(err, context.DeadlineExceeded)
+		if errors.As(err, &apiErr) {
+			transient = apiErr.Status == 408 || apiErr.Status == 429 || apiErr.Status >= 500
+		}
+		if !transient {
+			return err
+		}
+		wait := delay * (1 << attempt)
+		if apiErr != nil && apiErr.RetryAfter > wait {
+			wait = apiErr.RetryAfter
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
 		}
 	}
 }
