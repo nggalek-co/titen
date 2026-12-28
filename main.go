@@ -1460,6 +1460,8 @@ func (d *desktop) settingsView(c *ui.Context) {
 					components.Text(c, d.tr(c, "batchTranscriptionHint")).FontSize(11).TextColor(t.TextMuted)
 					components.Checkbox(c.Key("retain-audio"), &d.settings.RetainFullAudio, "").Label(d.tr(c, "retainFullAudio")).Disabled(d.busy || d.snapshot.State != app.Idle && d.snapshot.State != app.Paused)
 					components.Text(c, d.tr(c, "retainFullAudioHint")).FontSize(11).TextColor(t.TextMuted)
+					components.Checkbox(c.Key("drive-archive"), &d.settings.ArchiveToDrive, "").Label(d.tr(c, "driveArchive")).Disabled(d.busy || d.snapshot.State != app.Idle)
+					components.Text(c, d.tr(c, "driveArchiveHint")).FontSize(11).TextColor(t.TextMuted)
 				})
 				ui.Column(c).Gap(5).Children(func() {
 					components.Text(c, d.tr(c, "helperExe")).FontSize(12).FontWeight(600)
@@ -1760,7 +1762,9 @@ func main() {
 		if err != nil || token == "" {
 			return
 		}
-		d.service.ResumeAudioUploads(ctx, &saas.Client{BaseURL: endpoint, Token: token})
+		client := &saas.Client{BaseURL: endpoint, Token: token}
+		d.service.ResumeAudioUploads(ctx, client)
+		d.service.ResumeDriveArchives(ctx, client)
 	}()
 	d.liveList.FollowEnd = true
 	if cfg.MicrophoneID != "" {

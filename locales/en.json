@@ -126,6 +126,8 @@
   "batchTranscription": "Batch transcription",
   "batchOnly": "Always use batch transcription",
   "batchTranscriptionHint": "Live transcription is preferred. If streaming is unavailable, Titen records audio locally and uploads one-minute chunks for transcription.",
+  "driveArchive": "Save recordings to Google Drive after meetings",
+  "driveArchiveHint": "New recordings upload after Stop. Local copies expire 7 days after verification.",
   "retainFullAudio": "Upload audio for transcription recovery",
   "retainFullAudioHint": "Audio is always saved on this device. Enable uploads to recover interrupted live transcription.",
   "updateTitle": "Update available",

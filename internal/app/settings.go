@@ -10,6 +10,7 @@ import (
 )
 
 type Settings struct {
+	ArchiveToDrive       bool   `json:"archive_to_drive,omitempty"`
 	ServerEndpoint       string `json:"server_endpoint"`
 	ServerEndpointCustom bool   `json:"server_endpoint_custom,omitempty"`
 	MicrophoneID         string `json:"microphone_id"`

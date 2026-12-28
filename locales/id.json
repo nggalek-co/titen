@@ -126,6 +126,8 @@
   "batchTranscription": "Transkripsi batch",
   "batchOnly": "Selalu gunakan transkripsi batch",
   "batchTranscriptionHint": "Transkripsi langsung diprioritaskan. Jika tidak tersedia, Titen merekam audio secara lokal dan mengunggah potongan sekitar satu menit untuk transkripsi.",
+  "driveArchive": "Simpan rekaman ke Google Drive setelah rapat",
+  "driveArchiveHint": "Rekaman baru diunggah setelah rapat selesai. Salinan lokal dihapus 7 hari setelah verifikasi.",
   "retainFullAudio": "Unggah audio untuk pemulihan transkripsi",
   "retainFullAudioHint": "Audio selalu disimpan di perangkat ini. Aktifkan untuk mengunggah audio jika transkripsi langsung terganggu.",
   "updateTitle": "Pembaruan tersedia",

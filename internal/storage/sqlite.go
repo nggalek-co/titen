@@ -16,6 +16,9 @@ import (
 )
 
 type Meeting struct {
+	DriveChecksum          string `json:"driveChecksum,omitempty"`
+	DriveArchive           bool       `json:"driveArchive,omitempty"`
+	DriveVerifiedAt        *time.Time `json:"driveVerifiedAt,omitempty"`
 	RecoveryEnabled        bool       `json:"recoveryEnabled,omitempty"`
 	ConfirmedAudioMS       int64      `json:"confirmedAudioMs,omitempty"`
 	RecordedAudioMS        int64      `json:"recordedAudioMs,omitempty"`
@@ -137,6 +140,9 @@ func (s *Store) update(m Meeting) error {
 	return s.exec("UPDATE meetings SET data=? WHERE id=?", string(b), m.ID)
 }
 func (s *Store) FinishMeeting(ctx context.Context, id string) error {
+	return s.FinishRecording(id, false)
+}
+func (s *Store) FinishRecording(id string, archive bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, e := s.meeting(id)
@@ -144,6 +150,7 @@ func (s *Store) FinishMeeting(ctx context.Context, id string) error {
 		return e
 	}
 	now := time.Now()
+	m.DriveArchive = archive
 	m.EndedAt = &now
 	return s.update(m)
 }

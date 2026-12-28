@@ -64,6 +64,7 @@ type Service struct {
 	recorderMu      sync.Mutex
 	batchWorkers    map[string]bool
 	uploadMu        sync.Mutex
+	driveWorkers    sync.Map
 	capture         *audio.Capture
 	captureDone     chan struct{}
 	chunks          chan []byte
@@ -648,7 +649,11 @@ func (s *Service) stop(ctx context.Context) error {
 			s.fail(fmt.Errorf("mark interrupted meeting: %w", err))
 		}
 	}
-	err := s.Store.FinishMeeting(context.Background(), snap.MeetingID)
+	archive := s.settings.ArchiveToDrive && reconcileErr == nil && saved.RecordedAudioMS > 0
+	err := s.Store.FinishRecording(snap.MeetingID, archive)
+	if err == nil && archive {
+		s.startDriveArchive(s.recoveryCtx, s.client, snap.MeetingID)
+	}
 	s.setIdle()
 	slog.Info("meeting stopped", "meeting_id", snap.MeetingID)
 	return err
