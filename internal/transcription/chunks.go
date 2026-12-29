@@ -340,10 +340,6 @@ func (r *Recorder) seal() {
 	}
 	sum := sha256.Sum256(data)
 	r.total += int64(len(data))
-	if r.limit > 0 && r.total > r.limit {
-		r.fail(fmt.Errorf("audio recording reached its %d MiB disk limit; stop and start a new meeting", r.limit>>20))
-		return
-	}
 	r.onChunk(ChunkMeta{
 		ID:         r.newID(),
 		MeetingID:  r.meetingID,
@@ -354,6 +350,9 @@ func (r *Recorder) seal() {
 		Path:       r.name,
 		SizeBytes:  int64(len(data)),
 	})
+	if r.limit > 0 && r.total > r.limit {
+		r.fail(fmt.Errorf("audio recording reached its %d MiB disk limit; stop and start a new meeting", r.limit>>20))
+	}
 }
 
 // Close seals the open chunk. The last file may be short — that is fine.

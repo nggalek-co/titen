@@ -370,22 +370,6 @@ type ChunkRegistration struct {
 	Stored    bool   `json:"stored"`
 }
 
-// CreateCloudMeeting opens a cloud meeting for a locally saved recording
-// that never obtained a realtime session (capacity was full at start).
-func (c *Client) CreateCloudMeeting(ctx context.Context, title string) (string, error) {
-	var result struct {
-		MeetingID string `json:"meetingId"`
-	}
-	_, err := c.request(ctx, http.MethodPost, "/api/meetings", map[string]string{"title": title}, &result, true)
-	if err != nil {
-		return "", err
-	}
-	if result.MeetingID == "" {
-		return "", errors.New("Titen server returned an invalid meeting")
-	}
-	return result.MeetingID, nil
-}
-
 // CreateBatchMeeting uses a stable meeting ID so retries after a lost response converge.
 func (c *Client) CreateBatchMeeting(ctx context.Context, localID, title string) (string, error) {
 	if len(localID) != 32 {

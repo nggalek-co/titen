@@ -115,3 +115,17 @@ func TestBatchLookbackMovesAlreadyRecordedTailToNextChunk(t *testing.T) {
 		t.Fatalf("lookback lost recorded tail: %+v", chunks)
 	}
 }
+
+func TestDiskLimitKeepsLastSealedChunk(t *testing.T) {
+	var chunks []ChunkMeta
+	var failure error
+	r, err := NewRecorder(t.TempDir(), "meeting", 30*32000, func(m ChunkMeta) { chunks = append(chunks, m) }, func(e error) { failure = e }, func() string { return "chunk" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Write(make([]byte, 60*32000))
+	r.Close()
+	if failure == nil || len(chunks) != 1 || chunks[0].DurationMS != 60000 {
+		t.Fatalf("limit=%v registered chunks=%d", failure, len(chunks))
+	}
+}

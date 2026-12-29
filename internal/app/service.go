@@ -31,9 +31,8 @@ const (
 
 const preAuthorizationAudioChunks = 1250
 
-// Local retained audio is bounded: about five hours of WAV before the
-// writer stops the meeting with a clear message.
-const audioRecordingLimitBytes = 600 << 20
+// Allow eight hours at 32,000 bytes/s plus WAV headers and chunk overlap.
+const audioRecordingLimitBytes = 1 << 30
 
 type Snapshot struct {
 	State                        State

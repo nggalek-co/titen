@@ -48,7 +48,7 @@ func (s *Service) uploadMeetingAudio(ctx context.Context, client *saas.Client, m
 	}
 	cloudID := meeting.CloudMeetingID
 	if cloudID == "" {
-		cloudID, err = client.CreateCloudMeeting(ctx, meeting.Title)
+		cloudID, err = client.CreateBatchMeeting(ctx, meetingID, meeting.Title)
 		if err != nil {
 			slog.Warn("audio recovery upload could not create meeting", "meeting_id", meetingID, "error", err)
 			return
